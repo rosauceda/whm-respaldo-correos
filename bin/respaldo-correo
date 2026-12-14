@@ -1,0 +1,8 @@
+#!/usr/bin/python3 -I
+# Respaldo de Correo (restic + cPanel) - linea de comandos.
+import sys
+
+sys.path.insert(0, "/usr/local/respaldo-correo/lib")
+import rc_core  # noqa: E402
+
+sys.exit(rc_core.main(sys.argv[1:]))

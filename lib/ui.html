@@ -1,0 +1,736 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Respaldo de Correo</title>
+<style>
+  :root {
+    --azul: #1f5fbf; --azul-osc: #174a96; --azul-claro: #eaf1fc;
+    --texto: #1d2733; --suave: #5b6775; --borde: #d9dee5; --fondo: #f4f6f9; --blanco: #fff;
+    --ok: #1d7a46; --ok-f: #e3f4ea; --alerta: #9a5b00; --alerta-f: #fff3dc;
+    --error: #b42318; --error-f: #fdeceb; --gris-f: #eef0f3;
+    --radio: 8px;
+  }
+  * { box-sizing: border-box; }
+  [hidden] { display: none !important; }
+  body { margin: 0; font: 14px/1.5 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+         color: var(--texto); background: var(--fondo); }
+  a { color: var(--azul); }
+  code { font: 12.5px/1.4 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; background: var(--gris-f);
+         padding: 1px 5px; border-radius: 4px; word-break: break-all; }
+  header.top { background: var(--blanco); border-bottom: 1px solid var(--borde); padding: 14px 24px;
+               display: flex; align-items: center; gap: 18px; }
+  .volver { text-decoration: none; font-size: 13px; color: var(--suave); white-space: nowrap; }
+  .volver:hover { color: var(--azul); }
+  .titulo { display: flex; align-items: center; gap: 10px; }
+  .titulo h1 { font-size: 19px; margin: 0; font-weight: 650; }
+  .ver { font-size: 12px; color: var(--suave); background: var(--gris-f); border-radius: 10px; padding: 1px 8px; }
+  .envoltura { max-width: 1120px; margin: 0 auto; padding: 18px 24px 60px; }
+  nav.tabs { display: flex; gap: 4px; border-bottom: 1px solid var(--borde); margin: 4px 0 20px; overflow-x: auto; }
+  nav.tabs button { background: none; border: 0; border-bottom: 2px solid transparent; padding: 10px 14px;
+                    font: inherit; font-weight: 550; color: var(--suave); cursor: pointer; white-space: nowrap; }
+  nav.tabs button[aria-selected="true"] { color: var(--azul); border-bottom-color: var(--azul); }
+  nav.tabs button:hover { color: var(--texto); }
+  h2 { font-size: 16px; margin: 0; font-weight: 650; }
+  .aviso { border-radius: var(--radio); padding: 11px 14px; margin-bottom: 10px; display: flex; gap: 12px;
+           align-items: center; justify-content: space-between; border: 1px solid; }
+  .aviso.warn { background: var(--alerta-f); border-color: #f2d49b; color: #6b4100; }
+  .aviso.err { background: var(--error-f); border-color: #f4c3bf; color: #7a1911; }
+  .aviso.info { background: var(--azul-claro); border-color: #c7d8f3; color: #163a73; }
+  .cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 12px; margin-bottom: 20px; }
+  .card { background: var(--blanco); border: 1px solid var(--borde); border-radius: var(--radio); padding: 14px 16px; }
+  .card .k { font-size: 12px; text-transform: uppercase; letter-spacing: .04em; color: var(--suave); font-weight: 600; }
+  .card .v { font-size: 18px; font-weight: 650; margin-top: 4px; }
+  .card .s { font-size: 12.5px; color: var(--suave); margin-top: 2px; word-break: break-all; }
+  .barra { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin: 6px 0 10px; flex-wrap: wrap; }
+  .panel { background: var(--blanco); border: 1px solid var(--borde); border-radius: var(--radio); overflow: auto; }
+  table.tabla { width: 100%; border-collapse: collapse; }
+  .tabla th { text-align: left; font-size: 12px; text-transform: uppercase; letter-spacing: .04em; color: var(--suave);
+              background: #f8f9fb; padding: 9px 12px; border-bottom: 1px solid var(--borde); font-weight: 600; }
+  .tabla td { padding: 10px 12px; border-bottom: 1px solid #edf0f3; vertical-align: top; }
+  .tabla tr:last-child td { border-bottom: 0; }
+  .tabla td.num { white-space: nowrap; }
+  .tabla td.acc { text-align: right; white-space: nowrap; }
+  .sub { font-size: 12.5px; color: var(--suave); }
+  .msg-fila { font-size: 12.5px; margin-top: 3px; }
+  .msg-fila.err { color: var(--error); } .msg-fila.warn { color: var(--alerta); }
+  .badge { display: inline-block; font-size: 12px; font-weight: 650; border-radius: 10px; padding: 1px 9px; white-space: nowrap; }
+  .b-ok { background: var(--ok-f); color: var(--ok); } .b-alerta { background: var(--alerta-f); color: var(--alerta); }
+  .b-error { background: var(--error-f); color: var(--error); } .b-gris { background: var(--gris-f); color: var(--suave); }
+  .b-azul { background: var(--azul-claro); color: var(--azul); }
+  button.btn { font: inherit; font-weight: 550; border-radius: 6px; padding: 7px 14px; cursor: pointer;
+               border: 1px solid var(--borde); background: var(--blanco); color: var(--texto); }
+  button.btn:hover { border-color: #b8c1cc; background: #fafbfc; }
+  button.btn.prim { background: var(--azul); border-color: var(--azul); color: #fff; }
+  button.btn.prim:hover { background: var(--azul-osc); }
+  button.btn.chico { padding: 4px 10px; font-size: 13px; }
+  button.btn:disabled { opacity: .55; cursor: default; }
+  button:focus-visible, input:focus-visible, select:focus-visible { outline: 2px solid var(--azul); outline-offset: 2px; }
+  .vacio { padding: 26px; text-align: center; color: var(--suave); }
+  .trabajos { margin-bottom: 16px; display: grid; gap: 8px; }
+  .trabajo { background: var(--blanco); border: 1px solid var(--borde); border-left: 3px solid var(--azul);
+             border-radius: var(--radio); padding: 10px 14px; display: flex; gap: 12px; align-items: center; }
+  .trabajo.ok { border-left-color: var(--ok); } .trabajo.error { border-left-color: var(--error); }
+  .spin { width: 14px; height: 14px; border: 2px solid #c9d6ec; border-top-color: var(--azul); border-radius: 50%;
+          animation: g .8s linear infinite; flex: none; }
+  @keyframes g { to { transform: rotate(360deg); } }
+  .ayuda { color: var(--suave); margin: 0 0 14px; max-width: 760px; }
+  .fila { display: flex; gap: 10px; align-items: end; flex-wrap: wrap; margin-bottom: 16px; }
+  label.campo { display: grid; gap: 4px; font-weight: 550; font-size: 13px; }
+  label.campo .nota { font-weight: 400; color: var(--suave); font-size: 12.5px; }
+  input[type=text], input[type=password], input[type=email], input[type=number], input[type=time], select {
+    font: inherit; border: 1px solid #c5ccd5; border-radius: 6px; padding: 7px 10px; background: #fff; color: var(--texto); min-width: 0; }
+  select { min-width: 280px; }
+  form fieldset { background: var(--blanco); border: 1px solid var(--borde); border-radius: var(--radio);
+                  padding: 16px 18px 18px; margin: 0 0 14px; }
+  form legend { font-weight: 650; font-size: 15px; padding: 0 6px; }
+  .grid2 { display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: 12px 16px; }
+  .grid3 { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px 16px; }
+  .prog { display: flex; gap: 24px; align-items: end; flex-wrap: wrap; margin-bottom: 18px; }
+  .prog .check { padding-bottom: 8px; }
+  h3.sub-tit { font-size: 13.5px; margin: 0 0 8px; font-weight: 650; }
+  .radios { display: flex; gap: 18px; margin-bottom: 12px; flex-wrap: wrap; }
+  .radios label, .check { display: flex; gap: 7px; align-items: center; font-weight: 500; cursor: pointer; }
+  .preview { margin-top: 12px; font-size: 13px; color: var(--suave); }
+  .acciones { display: flex; gap: 10px; align-items: center; margin-top: 14px; flex-wrap: wrap; }
+  .resultado { font-size: 13px; }
+  .resultado.ok { color: var(--ok); } .resultado.err { color: var(--error); } .resultado.warn { color: var(--alerta); }
+  .dominio { border: 1px solid var(--borde); border-radius: var(--radio); margin-top: 10px; }
+  .dominio-cab { display: flex; justify-content: space-between; align-items: center; gap: 10px; padding: 9px 12px;
+                 background: #f8f9fb; border-bottom: 1px solid var(--borde); flex-wrap: wrap; border-radius: var(--radio) var(--radio) 0 0; }
+  .dominio-cab strong { font-size: 14px; }
+  .cuentas-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(220px, 1fr)); gap: 6px 14px; padding: 10px 12px; }
+  .cuentas-grid label { font-weight: 400; word-break: break-all; }
+  .cuentas-grid label.off { color: var(--suave); }
+  .guardar { position: sticky; bottom: 0; background: linear-gradient(transparent, var(--fondo) 30%); padding: 16px 0 6px;
+             display: flex; gap: 12px; align-items: center; }
+  pre.log { background: #111827; color: #d6dde6; border-radius: var(--radio); padding: 14px; max-height: 460px; overflow: auto;
+            font: 12px/1.5 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; white-space: pre-wrap; word-break: break-word; margin: 0; }
+  .pass { display: flex; gap: 8px; margin: 10px 0; flex-wrap: wrap; }
+  .pass input { flex: 1; min-width: 260px; font-family: ui-monospace, Menlo, Consolas, monospace; }
+  dialog { border: 0; border-radius: 12px; padding: 0; max-width: 520px; width: calc(100% - 32px); box-shadow: 0 20px 60px rgba(15,23,42,.3); }
+  dialog::backdrop { background: rgba(15,23,42,.45); }
+  .dlg-cuerpo { padding: 20px 22px 8px; } .dlg-cuerpo h3 { margin: 0 0 8px; font-size: 17px; }
+  .dlg-pie { display: flex; justify-content: flex-end; gap: 10px; padding: 14px 22px 18px; }
+  #toast { position: fixed; right: 20px; bottom: 20px; display: grid; gap: 8px; z-index: 50; max-width: 420px; }
+  .toast { background: #1d2733; color: #fff; padding: 11px 14px; border-radius: 8px; box-shadow: 0 8px 24px rgba(0,0,0,.2); font-size: 13.5px; }
+  .toast.err { background: var(--error); } .toast.ok { background: var(--ok); }
+  .clic { cursor: pointer; } .clic:hover td { background: #f8fafd; }
+  @media (max-width: 700px) {
+    .envoltura { padding: 14px; } header.top { padding: 12px 14px; }
+    .tabla .ocultable { display: none; } select { min-width: 0; width: 100%; }
+    .grid3 { grid-template-columns: 1fr; }
+  }
+</style>
+</head>
+<body>
+<header class="top">
+  <a class="volver" href="../../">&larr; WHM</a>
+  <div class="titulo">
+    <svg width="26" height="26" viewBox="0 0 24 24" aria-hidden="true"><rect x="2" y="5" width="20" height="14" rx="2.5" fill="#1f5fbf"/><path d="M3.5 7l8.5 6 8.5-6" fill="none" stroke="#fff" stroke-width="1.6"/></svg>
+    <h1>Respaldo de Correo</h1><span class="ver">v{{VERSION}}</span>
+  </div>
+</header>
+
+<div class="envoltura">
+  <div id="avisos"></div>
+  <nav class="tabs" role="tablist">
+    <button role="tab" data-tab="estado" aria-selected="true">Estado</button>
+    <button role="tab" data-tab="restaurar" aria-selected="false">Restaurar</button>
+    <button role="tab" data-tab="config" aria-selected="false">Configuración</button>
+    <button role="tab" data-tab="registro" aria-selected="false">Registro</button>
+  </nav>
+
+  <!-- ============ ESTADO ============ -->
+  <section id="t-estado">
+    <div class="cards">
+      <div class="card"><div class="k">Último respaldo general</div><div class="v" id="c-ultima">—</div><div class="s" id="c-ultima-s"></div></div>
+      <div class="card"><div class="k">Próximo respaldo</div><div class="v" id="c-proxima">—</div><div class="s" id="c-proxima-s"></div></div>
+      <div class="card"><div class="k">Cuentas respaldadas</div><div class="v" id="c-cuentas">—</div><div class="s" id="c-cuentas-s"></div></div>
+      <div class="card"><div class="k">Repositorio</div><div class="v" id="c-repo">—</div><div class="s" id="c-repo-s"></div></div>
+    </div>
+    <div class="trabajos" id="activos"></div>
+    <div class="barra">
+      <h2>Cuentas</h2>
+      <button class="btn prim" id="b-todas">Respaldar todas ahora</button>
+    </div>
+    <div class="panel">
+      <table class="tabla">
+        <thead><tr><th>Cuenta</th><th class="ocultable">Tamaño</th><th>Último respaldo</th><th>Resultado</th><th></th></tr></thead>
+        <tbody id="tb-cuentas"></tbody>
+      </table>
+      <div class="vacio" id="sin-cuentas" hidden>No hay cuentas seleccionadas. Elige cuáles respaldar en <a href="#" data-ir="config">Configuración</a>.</div>
+    </div>
+  </section>
+
+  <!-- ============ RESTAURAR ============ -->
+  <section id="t-restaurar" hidden>
+    <p class="ayuda">Restaurar <strong>no borra ni sobrescribe nada</strong>: el respaldo elegido aparece en una carpeta nueva
+      <code>Restaurado-AAAA-MM-DD_HHMM</code> dentro del mismo buzón, con sus subcarpetas. El usuario la ve en Outlook o en el webmail y saca lo que necesite.</p>
+    <div class="fila">
+      <label class="campo">Cuenta<select id="r-cuenta"></select></label>
+      <button class="btn" id="r-cargar">Ver respaldos</button>
+    </div>
+    <div class="trabajos" id="r-trabajo"></div>
+    <div class="panel" id="r-panel" hidden>
+      <table class="tabla">
+        <thead><tr><th>Fecha del respaldo</th><th class="ocultable">ID</th><th class="ocultable">Tamaño</th><th></th></tr></thead>
+        <tbody id="r-tb"></tbody>
+      </table>
+      <div class="vacio" id="r-vacio" hidden>Esta cuenta todavía no tiene respaldos.</div>
+    </div>
+  </section>
+
+  <!-- ============ CONFIGURACION ============ -->
+  <section id="t-config" hidden>
+    <form id="f-config" autocomplete="off">
+      <fieldset>
+        <legend>Almacenamiento S3</legend>
+        <div class="radios">
+          <label><input type="radio" name="S3_PROVEEDOR" value="aws"> Amazon S3</label>
+          <label><input type="radio" name="S3_PROVEEDOR" value="otro"> MinIO u otro compatible con S3</label>
+        </div>
+        <div class="grid2">
+          <label class="campo" id="campo-region">Región<input type="text" name="S3_REGION" placeholder="us-west-1"></label>
+          <label class="campo" id="campo-endpoint" hidden>Endpoint<input type="text" name="S3_ENDPOINT" placeholder="https://minio.midominio.com"></label>
+          <label class="campo">Bucket<input type="text" name="S3_BUCKET" placeholder="respaldos-correo"></label>
+          <label class="campo">Carpeta dentro del bucket (opcional)<input type="text" name="S3_PREFIJO" placeholder="mailserver"></label>
+          <label class="campo">Access Key<input type="text" name="AWS_ACCESS_KEY_ID" spellcheck="false"></label>
+          <label class="campo">Secret Key<input type="password" name="AWS_SECRET_ACCESS_KEY" spellcheck="false"></label>
+        </div>
+        <div class="preview">Repositorio de restic: <code id="repo-preview">—</code></div>
+        <div class="acciones">
+          <button type="button" class="btn" id="b-probar">Guardar y probar conexión</button>
+          <button type="button" class="btn" id="b-init" hidden>Inicializar repositorio</button>
+          <span class="resultado" id="repo-msg"></span>
+        </div>
+      </fieldset>
+
+      <fieldset>
+        <legend>Contraseña del repositorio</legend>
+        <p class="ayuda">Los respaldos van cifrados con esta contraseña, que se generó al instalar el plugin.
+          <strong>Guárdala en tu gestor de contraseñas.</strong> Si pierdes el servidor y no la tienes, los respaldos no se pueden recuperar.</p>
+        <div class="pass">
+          <input type="text" id="pass" readonly placeholder="••••••••••••••••" aria-label="Contraseña del repositorio">
+          <button type="button" class="btn" id="b-pass">Mostrar</button>
+          <button type="button" class="btn" id="b-copiar" hidden>Copiar</button>
+        </div>
+        <label class="check"><input type="checkbox" id="pass-ok"> Ya guardé la contraseña en un lugar seguro</label>
+      </fieldset>
+
+      <fieldset>
+        <legend>Programación y retención</legend>
+        <div class="prog">
+          <label class="check"><input type="checkbox" name="PROGRAMADO"> Respaldo automático diario</label>
+          <label class="campo">Hora<input type="time" name="HORA_RESPALDO"></label>
+        </div>
+        <h3 class="sub-tit">Respaldos a conservar</h3>
+        <div class="grid3">
+          <label class="campo">Diarios<input type="number" name="KEEP_DAILY" min="1" max="3650"></label>
+          <label class="campo">Semanales<input type="number" name="KEEP_WEEKLY" min="0" max="520"></label>
+          <label class="campo">Mensuales<input type="number" name="KEEP_MONTHLY" min="0" max="600"></label>
+        </div>
+        <p class="ayuda" style="margin-top:12px">Solo se sube lo nuevo en cada respaldo. Con 14 diarios, 8 semanales y 12 mensuales
+          puedes regresar hasta un año atrás. Los domingos el respaldo automático también libera espacio y verifica el repositorio.</p>
+      </fieldset>
+
+      <fieldset>
+        <legend>Alertas por correo</legend>
+        <div class="grid3">
+          <label class="campo">Enviar alertas a<input type="email" name="ALERTA_EMAIL" placeholder="admin@midominio.com"></label>
+          <label class="campo">Alertar si un buzón baja más de (%)<input type="number" name="UMBRAL_CAIDA" min="5" max="99"></label>
+          <label class="campo">Solo en buzones de más de (MB)<input type="number" name="MIN_ALERTA_MB" min="0"></label>
+        </div>
+        <p class="ayuda" style="margin-top:12px">También llega un aviso si algún respaldo falla.</p>
+      </fieldset>
+
+      <fieldset>
+        <legend>Cuentas a respaldar</legend>
+        <div class="fila" style="margin-bottom:6px">
+          <input type="text" id="filtro" placeholder="Buscar cuenta o dominio…" style="min-width:260px">
+          <span class="sub" id="sel-cuenta"></span>
+        </div>
+        <div id="dominios"></div>
+      </fieldset>
+
+      <div class="guardar">
+        <button type="submit" class="btn prim">Guardar configuración</button>
+        <span class="resultado" id="cfg-msg"></span>
+      </div>
+    </form>
+  </section>
+
+  <!-- ============ REGISTRO ============ -->
+  <section id="t-registro" hidden>
+    <div class="barra"><h2>Trabajos recientes</h2><button class="btn" id="b-refrescar-log">Actualizar</button></div>
+    <div class="panel" style="margin-bottom:20px">
+      <table class="tabla">
+        <thead><tr><th>Inicio</th><th>Tipo</th><th>Detalle</th><th>Resultado</th></tr></thead>
+        <tbody id="tb-trabajos"></tbody>
+      </table>
+      <div class="vacio" id="sin-trabajos" hidden>Todavía no hay trabajos.</div>
+    </div>
+    <div id="det-trabajo" hidden style="margin-bottom:20px">
+      <div class="barra"><h2 id="det-titulo">Detalle</h2></div>
+      <pre class="log" id="det-log"></pre>
+    </div>
+    <div class="barra"><h2>Registro general</h2><span class="sub">/var/log/respaldo-correo.log</span></div>
+    <pre class="log" id="log">Cargando…</pre>
+  </section>
+</div>
+
+<dialog id="dlg">
+  <div class="dlg-cuerpo"><h3 id="dlg-titulo"></h3><div id="dlg-texto"></div></div>
+  <div class="dlg-pie"><button class="btn" id="dlg-no">Cancelar</button><button class="btn prim" id="dlg-si">Confirmar</button></div>
+</dialog>
+<div id="toast" aria-live="polite"></div>
+
+<script>
+"use strict";
+const $ = (s, r = document) => r.querySelector(s);
+const $$ = (s, r = document) => Array.from(r.querySelectorAll(s));
+
+function h(tag, attrs, ...hijos) {
+  const e = document.createElement(tag);
+  for (const [k, v] of Object.entries(attrs || {})) {
+    if (v === null || v === undefined || v === false) continue;
+    if (k === "class") e.className = v;
+    else if (k.startsWith("on")) e.addEventListener(k.slice(2), v);
+    else e.setAttribute(k, v === true ? "" : v);
+  }
+  for (const x of hijos.flat()) if (x !== null && x !== undefined && x !== false)
+    e.append(x instanceof Node ? x : document.createTextNode(String(x)));
+  return e;
+}
+
+async function api(accion, opts = {}) {
+  const qs = new URLSearchParams(Object.assign({ accion }, opts.params || {}));
+  const init = { credentials: "same-origin" };
+  if (opts.body !== undefined) {
+    init.method = "POST";
+    init.headers = { "Content-Type": "application/json" };
+    init.body = JSON.stringify(opts.body);
+  }
+  let r;
+  try { r = await fetch("index.cgi?" + qs.toString(), init); }
+  catch (e) { throw new Error("No se pudo conectar con WHM. Revisa tu sesión."); }
+  let j;
+  try { j = await r.json(); }
+  catch (e) { throw new Error(r.status === 401 || r.status === 403 ? "La sesión de WHM expiró. Recarga la página." : "Respuesta no válida de WHM (" + r.status + ")."); }
+  if (!j.ok) throw new Error(j.error || "Error desconocido");
+  return j;
+}
+
+function toast(texto, tipo) {
+  const t = h("div", { class: "toast " + (tipo || "") }, texto);
+  $("#toast").append(t);
+  setTimeout(() => t.remove(), tipo === "err" ? 9000 : 5000);
+}
+
+function fmtBytes(n) {
+  if (n === null || n === undefined || n === "") return "—";
+  n = Number(n); const u = ["B", "KB", "MB", "GB", "TB"]; let i = 0;
+  while (Math.abs(n) >= 1024 && i < u.length - 1) { n /= 1024; i++; }
+  return (i === 0 ? n.toFixed(0) : n.toFixed(1)) + " " + u[i];
+}
+function fecha(iso) {
+  if (!iso) return null; const d = new Date(iso); return isNaN(d) ? null : d;
+}
+function fmtFecha(iso) {
+  const d = fecha(iso); if (!d) return "—";
+  return d.toLocaleString("es-MX", { day: "2-digit", month: "short", year: "numeric", hour: "2-digit", minute: "2-digit" });
+}
+function hace(iso) {
+  const d = fecha(iso); if (!d) return "";
+  const s = (Date.now() - d.getTime()) / 1000;
+  if (s < 0) { const m = -s / 60; return m < 60 ? "en " + Math.round(m) + " min" : "en " + Math.round(m / 60) + " h"; }
+  if (s < 90) return "hace un momento";
+  if (s < 3600) return "hace " + Math.round(s / 60) + " min";
+  if (s < 86400 * 2) return "hace " + Math.round(s / 3600) + " h";
+  return "hace " + Math.round(s / 86400) + " días";
+}
+function badge(resultado) {
+  const m = { OK: ["b-ok", "OK"], ALERTA: ["b-alerta", "Alerta"], ERROR: ["b-error", "Error"],
+              ok: ["b-ok", "Terminado"], error: ["b-error", "Con error"], ejecutando: ["b-azul", "En curso"], en_cola: ["b-azul", "En cola"] };
+  const [c, t] = m[resultado] || ["b-gris", "Sin respaldo"];
+  return h("span", { class: "badge " + c }, t);
+}
+
+function confirmar(titulo, texto, boton) {
+  const dlg = $("#dlg");
+  $("#dlg-titulo").textContent = titulo;
+  $("#dlg-texto").replaceChildren(...(Array.isArray(texto) ? texto : [texto]));
+  $("#dlg-si").textContent = boton || "Confirmar";
+  if (typeof dlg.showModal !== "function") return Promise.resolve(window.confirm(titulo));
+  return new Promise(res => {
+    const fin = v => { dlg.close(); $("#dlg-si").onclick = $("#dlg-no").onclick = null; res(v); };
+    $("#dlg-si").onclick = () => fin(true);
+    $("#dlg-no").onclick = () => fin(false);
+    dlg.oncancel = () => fin(false);
+    dlg.showModal();
+  });
+}
+
+/* ---------- Pestañas ---------- */
+const cargadores = {};
+function irA(tab) {
+  for (const b of $$("nav.tabs button")) b.setAttribute("aria-selected", String(b.dataset.tab === tab));
+  for (const s of $$("main, section")) if (s.id && s.id.startsWith("t-")) s.hidden = s.id !== "t-" + tab;
+  if (cargadores[tab]) cargadores[tab]();
+}
+$$("nav.tabs button").forEach(b => b.addEventListener("click", () => irA(b.dataset.tab)));
+document.addEventListener("click", e => {
+  const a = e.target.closest("[data-ir]");
+  if (a) { e.preventDefault(); irA(a.dataset.ir); }
+});
+
+/* ---------- Trabajos en segundo plano ---------- */
+const seguidos = new Map(); // id -> {contenedor, alTerminar}
+function tarjetaTrabajo(t) {
+  const enCurso = t.estado === "en_cola" || t.estado === "ejecutando";
+  const p = t.params || {};
+  const que = t.tipo === "restauracion"
+    ? "Restaurando " + (p.email || "") + " (" + String(p.snapshot || "").slice(0, 8) + ")"
+    : (p.cuentas && p.cuentas.length ? "Respaldando " + p.cuentas.join(", ") : "Respaldando todas las cuentas seleccionadas");
+  const ultima = (t.log || "").trim().split("\n").filter(Boolean).pop() || "";
+  return h("div", { class: "trabajo " + (enCurso ? "" : t.estado) },
+    enCurso ? h("div", { class: "spin" }) : badge(t.estado),
+    h("div", {}, h("div", {}, enCurso ? que + "…" : (t.mensaje || que)),
+      enCurso && ultima ? h("div", { class: "sub" }, ultima.replace(/^\S+ \S+ /, "")) : null));
+}
+function seguir(t, contenedor, alTerminar) {
+  seguidos.set(t.id, { contenedor, alTerminar });
+  pintarTrabajo(t);
+  setTimeout(() => sondear(t.id), 2000);
+}
+function pintarTrabajo(t) {
+  const s = seguidos.get(t.id); if (!s) return;
+  const prev = s.contenedor.querySelector('[data-job="' + t.id + '"]');
+  const nuevo = tarjetaTrabajo(t); nuevo.dataset.job = t.id;
+  prev ? prev.replaceWith(nuevo) : s.contenedor.prepend(nuevo);
+}
+async function sondear(id) {
+  const s = seguidos.get(id); if (!s) return;
+  try {
+    const t = (await api("trabajo", { params: { id } })).trabajo;
+    pintarTrabajo(t);
+    if (t.estado === "en_cola" || t.estado === "ejecutando") { setTimeout(() => sondear(id), 3000); return; }
+    seguidos.delete(id);
+    toast(t.mensaje || "Trabajo terminado", t.estado === "ok" ? "ok" : "err");
+    if (s.alTerminar) s.alTerminar(t);
+    setTimeout(() => { const n = s.contenedor.querySelector('[data-job="' + id + '"]'); if (n) n.remove(); }, 15000);
+  } catch (e) { setTimeout(() => sondear(id), 6000); }
+}
+
+/* ---------- Estado ---------- */
+let ESTADO = null;
+function pintarAvisos(e) {
+  const av = $("#avisos"); av.replaceChildren();
+  const aviso = (tipo, texto, boton, accion) => av.append(h("div", { class: "aviso " + tipo }, h("div", {}, texto),
+    boton ? h("button", { class: "btn chico", onclick: accion }, boton) : null));
+  if (!e.restic) aviso("err", "restic no está instalado en el servidor. Vuelve a correr install.sh o instala el paquete restic.");
+  if (!e.configurado) aviso("warn", "Falta configurar el almacenamiento S3 para empezar a respaldar.", "Configurar", () => irA("config"));
+  else if (!e.repo_estado) aviso("warn", "Prueba la conexión con el S3 e inicializa el repositorio.", "Ir a configuración", () => irA("config"));
+  else if (!e.repo_estado.inicializado) aviso(e.repo_estado.conecta ? "warn" : "err", e.repo_estado.mensaje, "Revisar", () => irA("config"));
+  if (!e.password_guardada) aviso("info", "Guarda la contraseña del repositorio en un lugar seguro: sin ella los respaldos no se pueden recuperar.", "Ver contraseña", () => { irA("config"); setTimeout(() => $("#b-pass").focus(), 200); });
+  (e.avisos || []).forEach(t => aviso("err", t));
+}
+async function cargarEstado() {
+  let e;
+  try { e = await api("estado"); } catch (err) { toast(err.message, "err"); return; }
+  ESTADO = e;
+  pintarAvisos(e);
+  const u = e.ultima;
+  $("#c-ultima").textContent = u ? hace(u.fin) || fmtFecha(u.fin) : "Nunca";
+  $("#c-ultima-s").textContent = u ? fmtFecha(u.fin) + " · " + u.ok + " de " + u.cuentas + " OK" + (u.fallas.length ? " · " + u.fallas.length + " con error" : "") : "Todavía no corre el respaldo general";
+  $("#c-proxima").textContent = e.programado ? (hace(e.proxima) || "—") : "Desactivado";
+  $("#c-proxima-s").textContent = e.programado ? "Todos los días a las " + e.hora : "Actívalo en Configuración";
+  const sel = e.cuentas.filter(c => c.seleccionada).length;
+  $("#c-cuentas").textContent = sel + " de " + e.total_buzones;
+  $("#c-cuentas-s").textContent = "buzones del servidor";
+  const rs = e.repo_estado;
+  $("#c-repo").textContent = !e.configurado ? "Sin configurar" : !rs ? "Sin probar" : rs.inicializado ? "Listo" : rs.conecta ? "Sin inicializar" : "Sin conexión";
+  $("#c-repo-s").textContent = e.repositorio || "";
+
+  const tb = $("#tb-cuentas"); tb.replaceChildren();
+  $("#sin-cuentas").hidden = e.cuentas.length > 0;
+  for (const c of e.cuentas) {
+    const claseMsg = c.resultado === "ERROR" ? "err" : c.resultado === "ALERTA" ? "warn" : "";
+    tb.append(h("tr", {},
+      h("td", {}, h("div", {}, c.email), !c.seleccionada ? h("div", { class: "sub" }, "Ya no está en la selección") : null),
+      h("td", { class: "num ocultable" }, fmtBytes(c.tam)),
+      h("td", { class: "num" }, c.fecha ? h("div", {}, hace(c.fecha)) : "—",
+        c.fecha ? h("div", { class: "sub" }, fmtFecha(c.fecha)) : null,
+        c.resultado === "ERROR" && c.ultimo_ok ? h("div", { class: "sub" }, "Último OK: " + fmtFecha(c.ultimo_ok)) : null),
+      h("td", {}, badge(c.resultado), c.mensaje ? h("div", { class: "msg-fila " + claseMsg }, c.mensaje) : null),
+      h("td", { class: "acc" },
+        h("button", { class: "btn chico", onclick: () => respaldar([c.email]), disabled: !e.configurado }, "Respaldar"), " ",
+        h("button", { class: "btn chico", onclick: () => { irA("restaurar"); elegirCuenta(c.email); } }, "Respaldos"))));
+  }
+  $("#b-todas").disabled = !e.configurado || sel === 0;
+  const act = $("#activos");
+  for (const t of e.trabajos_activos) if (!seguidos.has(t.id)) seguir(t, act, cargarEstado);
+}
+cargadores.estado = cargarEstado;
+
+async function respaldar(cuentas) {
+  try {
+    const t = (await api("respaldar", { body: { cuentas } })).trabajo;
+    toast(cuentas.length ? "Respaldo de " + cuentas.join(", ") + " iniciado" : "Respaldo de todas las cuentas iniciado");
+    if (!seguidos.has(t.id)) seguir(t, $("#activos"), cargarEstado);
+  } catch (e) { toast(e.message, "err"); }
+}
+$("#b-todas").addEventListener("click", async () => {
+  const n = ESTADO ? ESTADO.cuentas.filter(c => c.seleccionada).length : 0;
+  if (await confirmar("Respaldar todas ahora", "Se van a respaldar las " + n + " cuentas seleccionadas. Solo se sube lo nuevo desde el último respaldo.", "Respaldar"))
+    respaldar([]);
+});
+
+/* ---------- Restaurar ---------- */
+let BUZONES = null;
+async function cargarBuzones() {
+  if (BUZONES) return BUZONES;
+  const c = await api("config"); BUZONES = c.buzones; return BUZONES;
+}
+async function prepararRestaurar() {
+  const sel = $("#r-cuenta");
+  if (sel.options.length) return;
+  try {
+    const b = await cargarBuzones();
+    sel.append(h("option", { value: "" }, "Elige una cuenta…"));
+    for (const [dom, cuentas] of Object.entries(b)) {
+      const g = h("optgroup", { label: dom });
+      cuentas.forEach(c => g.append(h("option", { value: c + "@" + dom }, c + "@" + dom)));
+      sel.append(g);
+    }
+    if (ESTADO) for (const c of ESTADO.cuentas)
+      if (!$$("option", sel).some(o => o.value === c.email)) sel.append(h("option", { value: c.email }, c.email));
+    if (sel.dataset.pendiente) { sel.value = sel.dataset.pendiente; delete sel.dataset.pendiente; cargarSnapshots(); }
+  } catch (e) { toast(e.message, "err"); }
+}
+cargadores.restaurar = prepararRestaurar;
+function elegirCuenta(email) {
+  const sel = $("#r-cuenta");
+  if (sel.options.length) { sel.value = email; cargarSnapshots(); } else sel.dataset.pendiente = email;
+}
+async function cargarSnapshots() {
+  const email = $("#r-cuenta").value;
+  if (!email) return;
+  const tb = $("#r-tb"); $("#r-panel").hidden = false; $("#r-vacio").hidden = true;
+  tb.replaceChildren(h("tr", {}, h("td", { colspan: 4 }, h("div", { class: "fila", style: "margin:0" }, h("div", { class: "spin" }), "Consultando los respaldos en el S3…"))));
+  try {
+    const r = await api("snapshots", { params: { email } });
+    tb.replaceChildren();
+    $("#r-vacio").hidden = r.snapshots.length > 0;
+    r.snapshots.forEach((s, i) => tb.append(h("tr", {},
+      h("td", {}, h("div", {}, fmtFecha(s.fecha_iso)), h("div", { class: "sub" }, (i === 0 ? "Más reciente · " : "") + hace(s.fecha_iso))),
+      h("td", { class: "ocultable" }, h("code", {}, s.short_id)),
+      h("td", { class: "num ocultable" }, fmtBytes(s.tam)),
+      h("td", { class: "acc" }, h("button", { class: "btn chico prim", onclick: () => restaurar(email, s) }, "Restaurar")))));
+  } catch (e) { tb.replaceChildren(); $("#r-panel").hidden = true; toast(e.message, "err"); }
+}
+$("#r-cargar").addEventListener("click", cargarSnapshots);
+$("#r-cuenta").addEventListener("change", cargarSnapshots);
+async function restaurar(email, s) {
+  const etiqueta = s.fecha.replace(" ", "_").replace(":", "");
+  const ok = await confirmar("Restaurar respaldo", [
+    h("p", {}, "Se va a restaurar el respaldo del ", h("strong", {}, fmtFecha(s.fecha_iso)), " de ", h("strong", {}, email), "."),
+    h("p", {}, "Aparecerá en la carpeta ", h("code", {}, "Restaurado-" + etiqueta), " del buzón. No se borra ni se sobrescribe ningún correo actual."),
+    h("p", { class: "sub" }, "Lo restaurado cuenta contra la cuota del buzón.")], "Restaurar");
+  if (!ok) return;
+  try {
+    const t = (await api("restaurar", { body: { email, snapshot: s.id } })).trabajo;
+    seguir(t, $("#r-trabajo"), null);
+  } catch (e) { toast(e.message, "err"); }
+}
+
+/* ---------- Configuración ---------- */
+let CFG = null;
+const form = $("#f-config");
+function campo(n) { return form.elements[n]; }
+function proveedor() { const r = form.querySelector('input[name="S3_PROVEEDOR"]:checked'); return r ? r.value : "aws"; }
+function vistaRepo() {
+  const aws = proveedor() === "aws";
+  $("#campo-region").hidden = !aws; $("#campo-endpoint").hidden = aws;
+  const bucket = campo("S3_BUCKET").value.trim(), pref = campo("S3_PREFIJO").value.trim().replace(/^\/+|\/+$/g, "");
+  if (!bucket) { $("#repo-preview").textContent = CFG && CFG.repositorio && !CFG.config.S3_BUCKET ? CFG.repositorio : "—"; return; }
+  const suf = bucket + (pref ? "/" + pref : "");
+  const reg = campo("S3_REGION").value.trim();
+  $("#repo-preview").textContent = aws ? "s3:" + (reg ? "s3." + reg + ".amazonaws.com" : "s3.amazonaws.com") + "/" + suf
+                                       : "s3:" + campo("S3_ENDPOINT").value.trim().replace(/\/+$/, "") + "/" + suf;
+}
+["S3_BUCKET", "S3_PREFIJO", "S3_REGION", "S3_ENDPOINT"].forEach(n => campo(n).addEventListener("input", vistaRepo));
+$$('input[name="S3_PROVEEDOR"]').forEach(r => r.addEventListener("change", vistaRepo));
+
+async function cargarConfig() {
+  try { CFG = await api("config"); } catch (e) { toast(e.message, "err"); return; }
+  BUZONES = CFG.buzones;
+  const c = CFG.config;
+  for (const k of ["S3_REGION", "S3_ENDPOINT", "S3_BUCKET", "S3_PREFIJO", "AWS_ACCESS_KEY_ID", "HORA_RESPALDO",
+                   "KEEP_DAILY", "KEEP_WEEKLY", "KEEP_MONTHLY", "ALERTA_EMAIL", "UMBRAL_CAIDA", "MIN_ALERTA_MB"])
+    campo(k).value = c[k] || "";
+  form.querySelector('input[name="S3_PROVEEDOR"][value="' + (c.S3_PROVEEDOR === "otro" ? "otro" : "aws") + '"]').checked = true;
+  campo("PROGRAMADO").checked = c.PROGRAMADO === "1";
+  campo("AWS_SECRET_ACCESS_KEY").value = "";
+  campo("AWS_SECRET_ACCESS_KEY").placeholder = c.TIENE_SECRET ? "•••••••• (vacía = sin cambios)" : "";
+  vistaRepo();
+  pintarCuentas(CFG.buzones, CFG.cuentas);
+  if (ESTADO) { $("#pass-ok").checked = !!ESTADO.password_guardada; mostrarRepoEstado(ESTADO.repo_estado); }
+}
+cargadores.config = cargarConfig;
+
+function pintarCuentas(buzones, seleccion) {
+  const cont = $("#dominios"); cont.replaceChildren();
+  const sel = new Set(seleccion);
+  const conocidos = new Set();
+  for (const [dom, cuentas] of Object.entries(buzones)) {
+    const todo = sel.has("@" + dom);
+    const chkDom = h("input", { type: "checkbox", "data-dominio": dom, checked: todo });
+    const grid = h("div", { class: "cuentas-grid" });
+    for (const c of cuentas) {
+      const email = c + "@" + dom; conocidos.add(email);
+      const chk = h("input", { type: "checkbox", "data-email": email, checked: todo || sel.has(email), disabled: todo });
+      grid.append(h("label", { class: "check" + (todo ? " off" : ""), "data-busca": email }, chk, email));
+    }
+    chkDom.addEventListener("change", () => {
+      $$("input[data-email]", grid).forEach(x => { x.disabled = chkDom.checked; if (chkDom.checked) x.checked = true; x.parentElement.classList.toggle("off", chkDom.checked); });
+      contarSeleccion();
+    });
+    grid.addEventListener("change", contarSeleccion);
+    cont.append(h("div", { class: "dominio", "data-dom": dom },
+      h("div", { class: "dominio-cab" }, h("div", {}, h("strong", {}, dom), h("span", { class: "sub" }, "  ·  " + cuentas.length + " cuenta(s)")),
+        h("label", { class: "check" }, chkDom, "Todas, incluidas las que se creen después")), grid));
+  }
+  const huerfanas = [...sel].filter(e => !e.startsWith("@") && !conocidos.has(e));
+  if (huerfanas.length) {
+    const grid = h("div", { class: "cuentas-grid" });
+    huerfanas.forEach(e => grid.append(h("label", { class: "check", "data-busca": e }, h("input", { type: "checkbox", "data-email": e, checked: true }), e)));
+    cont.append(h("div", { class: "dominio" }, h("div", { class: "dominio-cab" }, h("strong", {}, "En la lista pero no existen en el servidor")), grid));
+  }
+  if (!Object.keys(buzones).length) cont.append(h("div", { class: "vacio" }, "No se encontraron buzones en el servidor."));
+  contarSeleccion();
+}
+function seleccionCuentas() {
+  const lista = [];
+  $$("input[data-dominio]").forEach(d => { if (d.checked) lista.push("@" + d.dataset.dominio); });
+  const doms = new Set(lista.map(x => x.slice(1)));
+  $$("input[data-email]").forEach(x => { if (x.checked && !doms.has(x.dataset.email.split("@")[1])) lista.push(x.dataset.email); });
+  return lista;
+}
+function contarSeleccion() {
+  const n = $$("input[data-email]").filter(x => x.checked).length;
+  $("#sel-cuenta").textContent = n + " cuenta(s) seleccionada(s)";
+}
+$("#filtro").addEventListener("input", e => {
+  const q = e.target.value.trim().toLowerCase();
+  $$("[data-busca]").forEach(l => { l.hidden = q && !l.dataset.busca.includes(q); });
+  $$(".dominio[data-dom]").forEach(d => { d.hidden = q && !d.dataset.dom.includes(q) && !$$("[data-busca]", d).some(l => !l.hidden); });
+});
+
+function datosForm() {
+  const d = {};
+  for (const k of ["S3_REGION", "S3_ENDPOINT", "S3_BUCKET", "S3_PREFIJO", "AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY",
+                   "HORA_RESPALDO", "KEEP_DAILY", "KEEP_WEEKLY", "KEEP_MONTHLY", "ALERTA_EMAIL", "UMBRAL_CAIDA", "MIN_ALERTA_MB"])
+    d[k] = campo(k).value.trim();
+  d.S3_PROVEEDOR = proveedor();
+  d.PROGRAMADO = campo("PROGRAMADO").checked ? "1" : "0";
+  d.CUENTAS = seleccionCuentas();
+  return d;
+}
+function resultado(sel, texto, tipo) { const e = $(sel); e.textContent = texto; e.className = "resultado " + (tipo || ""); }
+async function guardar() {
+  const datos = datosForm();
+  const repoAntes = CFG ? CFG.repositorio : "";
+  await api("guardar_config", { body: datos });
+  BUZONES = null;
+  await cargarConfig();
+  cargarEstado();
+  return repoAntes && CFG.repositorio !== repoAntes;
+}
+form.addEventListener("submit", async ev => {
+  ev.preventDefault();
+  const b = form.querySelector('button[type="submit"]'); b.disabled = true;
+  resultado("#cfg-msg", "Guardando…");
+  try {
+    const cambio = await guardar();
+    resultado("#cfg-msg", "Configuración guardada." + (cambio ? " Cambiaste el repositorio: prueba la conexión." : ""), "ok");
+    toast("Configuración guardada", "ok");
+  } catch (e) { resultado("#cfg-msg", e.message, "err"); }
+  b.disabled = false;
+});
+function mostrarRepoEstado(rs) {
+  if (!rs) { resultado("#repo-msg", ""); $("#b-init").hidden = true; return; }
+  resultado("#repo-msg", rs.mensaje, rs.inicializado ? "ok" : rs.conecta ? "warn" : "err");
+  $("#b-init").hidden = !(rs.conecta && !rs.inicializado);
+}
+$("#b-probar").addEventListener("click", async () => {
+  const b = $("#b-probar"); b.disabled = true; resultado("#repo-msg", "Guardando y probando la conexión…");
+  try {
+    await guardar();
+    const r = await api("probar", { body: {} });
+    mostrarRepoEstado(r.repo_estado); cargarEstado();
+  } catch (e) { resultado("#repo-msg", e.message, "err"); }
+  b.disabled = false;
+});
+$("#b-init").addEventListener("click", async () => {
+  const ok = await confirmar("Inicializar repositorio", [
+    h("p", {}, "Se va a crear el repositorio de restic en ", h("code", {}, CFG ? CFG.repositorio : ""), "."),
+    h("p", {}, "Queda cifrado con la contraseña del repositorio. Antes de seguir, asegúrate de haberla guardado.")], "Inicializar");
+  if (!ok) return;
+  const b = $("#b-init"); b.disabled = true; resultado("#repo-msg", "Inicializando…");
+  try { const r = await api("inicializar", { body: {} }); mostrarRepoEstado(r.repo_estado); cargarEstado(); toast("Repositorio inicializado", "ok"); }
+  catch (e) { resultado("#repo-msg", e.message, "err"); }
+  b.disabled = false;
+});
+$("#b-pass").addEventListener("click", async () => {
+  const inp = $("#pass");
+  if (inp.value) { inp.value = ""; $("#b-pass").textContent = "Mostrar"; $("#b-copiar").hidden = true; return; }
+  try { inp.value = (await api("mostrar_password", { body: {} })).password; $("#b-pass").textContent = "Ocultar"; $("#b-copiar").hidden = false; }
+  catch (e) { toast(e.message, "err"); }
+});
+$("#b-copiar").addEventListener("click", async () => {
+  const inp = $("#pass");
+  try { await navigator.clipboard.writeText(inp.value); toast("Contraseña copiada", "ok"); }
+  catch (e) { inp.select(); document.execCommand("copy"); toast("Contraseña copiada", "ok"); }
+});
+$("#pass-ok").addEventListener("change", async e => {
+  try { await api("password_guardada", { body: { guardada: e.target.checked } }); cargarEstado(); }
+  catch (err) { toast(err.message, "err"); }
+});
+
+/* ---------- Registro ---------- */
+async function cargarRegistro() {
+  try {
+    const [t, l] = await Promise.all([api("trabajos"), api("log")]);
+    const tb = $("#tb-trabajos"); tb.replaceChildren();
+    $("#sin-trabajos").hidden = t.trabajos.length > 0;
+    for (const j of t.trabajos) {
+      const p = j.params || {};
+      const det = j.tipo === "restauracion" ? (p.email + " · " + String(p.snapshot || "").slice(0, 8)) : (p.cuentas && p.cuentas.length ? p.cuentas.join(", ") : "Todas las seleccionadas");
+      tb.append(h("tr", { class: "clic", onclick: () => verTrabajo(j.id) },
+        h("td", { class: "num" }, fmtFecha(j.inicio || j.creado)),
+        h("td", {}, j.tipo === "restauracion" ? "Restauración" : "Respaldo"),
+        h("td", {}, det),
+        h("td", {}, badge(j.estado), j.mensaje ? h("div", { class: "msg-fila " + (j.estado === "error" ? "err" : "") }, j.mensaje) : null)));
+    }
+    const pre = $("#log"); pre.textContent = l.log || "El registro está vacío."; pre.scrollTop = pre.scrollHeight;
+  } catch (e) { toast(e.message, "err"); }
+}
+async function verTrabajo(id) {
+  try {
+    const t = (await api("trabajo", { params: { id } })).trabajo;
+    $("#det-trabajo").hidden = false;
+    $("#det-titulo").textContent = (t.tipo === "restauracion" ? "Restauración" : "Respaldo") + " del " + fmtFecha(t.inicio || t.creado);
+    $("#det-log").textContent = t.log || "Sin salida.";
+    $("#det-trabajo").scrollIntoView({ behavior: "smooth", block: "start" });
+  } catch (e) { toast(e.message, "err"); }
+}
+cargadores.registro = cargarRegistro;
+$("#b-refrescar-log").addEventListener("click", cargarRegistro);
+
+cargarEstado();
+setInterval(() => { if (!$("#t-estado").hidden && !document.hidden) cargarEstado(); }, 60000);
+</script>
+</body>
+</html>

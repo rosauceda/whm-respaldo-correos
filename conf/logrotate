@@ -1,0 +1,9 @@
+/var/log/respaldo-correo.log {
+    monthly
+    rotate 12
+    compress
+    delaycompress
+    missingok
+    notifempty
+    create 0600 root root
+}

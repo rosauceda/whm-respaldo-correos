@@ -1,0 +1,1114 @@
+"""Respaldo de Correo para cPanel/WHM: nucleo compartido por la linea de
+comandos y el plugin de WHM.
+
+Respalda buzones de correo con restic hacia un almacenamiento S3 y los
+restaura a una carpeta "Restaurado-..." del mismo buzon, sin sobrescribir.
+Compatible con Python 3.6+ (AlmaLinux / Rocky / CloudLinux 8 y 9).
+"""
+
+import datetime as dt
+import fcntl
+import io
+import json
+import os
+import pwd
+import re
+import secrets
+import shlex
+import shutil
+import socket
+import subprocess
+import sys
+import traceback
+from email.message import EmailMessage
+from pathlib import Path
+
+VERSION = "1.0.1"
+
+# --- Rutas -------------------------------------------------------------------
+CONF_DIR = Path("/etc/respaldo-correo")
+CONFIG_FILE = CONF_DIR / "config.env"
+PASSWORD_FILE = CONF_DIR / "restic-password"
+CUENTAS_FILE = CONF_DIR / "cuentas.txt"
+STATE_DIR = Path("/var/lib/respaldo-correo")
+ESTADO_DIR = STATE_DIR / "estado"
+JOBS_DIR = STATE_DIR / "trabajos"
+ULTIMA_FILE = STATE_DIR / "ultima_ejecucion.json"
+REPO_FILE = STATE_DIR / "repositorio.json"
+PASS_GUARDADA_FLAG = STATE_DIR / "password_guardada"
+LOCK_FILE = STATE_DIR / "respaldo.lock"
+CACHE_DIR = Path("/var/cache/respaldo-correo")
+LOG_FILE = Path("/var/log/respaldo-correo.log")
+CRON_FILE = Path("/etc/cron.d/respaldo-correo")
+BIN = "/usr/local/respaldo-correo/bin/respaldo-correo"
+USERDOMAINS = Path("/etc/userdomains")
+PATH_SEGURO = ("/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:"
+               "/usr/local/cpanel/3rdparty/bin")
+
+# --- Validaciones ------------------------------------------------------------
+_ETIQ = r"[A-Za-z0-9](?:[A-Za-z0-9\-]{0,61}[A-Za-z0-9])?"
+DOMINIO_RE = re.compile(r"^" + _ETIQ + r"(?:\." + _ETIQ + r")+$")
+LOCAL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._%+\-]{0,63}$")
+SNAP_RE = re.compile(r"^[0-9a-f]{8,64}$")
+JOB_RE = re.compile(r"^[0-9]{8}-[0-9]{6}-[0-9a-f]{6}$")
+USUARIO_RE = re.compile(r"^[a-z0-9_][a-z0-9_.\-]{0,31}$")
+BUCKET_RE = re.compile(r"^[a-z0-9][a-z0-9.\-]{1,61}[a-z0-9]$")
+PREFIJO_RE = re.compile(r"^[A-Za-z0-9._\-]+(?:/[A-Za-z0-9._\-]+)*$")
+ENDPOINT_RE = re.compile(r"^https?://[A-Za-z0-9.\-]+(?::[0-9]{1,5})?/?$")
+REGION_RE = re.compile(r"^[a-z0-9\-]{0,40}$")
+LLAVE_RE = re.compile(r"^[A-Za-z0-9/+=._\-]{1,256}$")
+HORA_RE = re.compile(r"^([01][0-9]|2[0-3]):([0-5][0-9])$")
+
+# --- Configuracion -----------------------------------------------------------
+CLAVES = [
+    "S3_PROVEEDOR", "S3_ENDPOINT", "S3_REGION", "S3_BUCKET", "S3_PREFIJO",
+    "AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "RESTIC_REPOSITORY",
+    "ALERTA_EMAIL", "UMBRAL_CAIDA", "MIN_ALERTA_MB",
+    "KEEP_DAILY", "KEEP_WEEKLY", "KEEP_MONTHLY",
+    "PROGRAMADO", "HORA_RESPALDO",
+]
+DEFAULTS = {
+    "S3_PROVEEDOR": "aws", "S3_ENDPOINT": "", "S3_REGION": "us-west-1",
+    "S3_BUCKET": "", "S3_PREFIJO": "",
+    "AWS_ACCESS_KEY_ID": "", "AWS_SECRET_ACCESS_KEY": "", "RESTIC_REPOSITORY": "",
+    "ALERTA_EMAIL": "", "UMBRAL_CAIDA": "50", "MIN_ALERTA_MB": "10",
+    "KEEP_DAILY": "14", "KEEP_WEEKLY": "8", "KEEP_MONTHLY": "12",
+    "PROGRAMADO": "1", "HORA_RESPALDO": "02:00",
+}
+
+# Cuando es True, log() tambien imprime en pantalla (linea de comandos y
+# trabajos en segundo plano). El CGI lo deja en False.
+ECO = False
+
+
+class ErrorRC(Exception):
+    """Error esperado, con un mensaje para mostrar al usuario."""
+
+
+# =============================================================================
+# Utilidades
+# =============================================================================
+def ahora():
+    return dt.datetime.now().astimezone()
+
+
+def ahora_iso():
+    return ahora().isoformat(timespec="seconds")
+
+
+def _stdout_utf8():
+    """Garantiza salida UTF-8 aunque cron o systemd no definan LANG (Python 3.6)."""
+    # Cada envoltura abre su propio objeto sobre el descriptor (closefd=False), asi que
+    # cuando se descarta una envoltura anterior no cierra la salida.
+    try:
+        for fd, nombre in ((1, "stdout"), (2, "stderr")):
+            crudo = io.BufferedWriter(io.FileIO(fd, "w", closefd=False))
+            setattr(sys, nombre, io.TextIOWrapper(crudo, encoding="utf-8", errors="replace",
+                                                  line_buffering=True))
+    except (OSError, ValueError):
+        pass
+
+
+def log(msg):
+    linea = "{} {}".format(ahora().strftime("%Y-%m-%d %H:%M:%S"), msg)
+    if ECO:
+        print(linea, flush=True)
+    try:
+        with open(str(LOG_FILE), "a", encoding="utf-8") as f:
+            f.write(linea + "\n")
+        os.chmod(str(LOG_FILE), 0o600)
+    except OSError:
+        pass
+
+
+def log_excepcion(contexto):
+    log("ERROR interno en {}: {}".format(
+        contexto, traceback.format_exc().strip().replace("\n", " | ")))
+
+
+def escribir_json(ruta, datos, modo=0o600):
+    ruta = Path(ruta)
+    ruta.parent.mkdir(parents=True, exist_ok=True)
+    tmp = ruta.with_name("." + ruta.name + ".tmp")
+    with open(str(tmp), "w", encoding="utf-8") as f:
+        json.dump(datos, f, ensure_ascii=False, indent=1)
+    os.chmod(str(tmp), modo)
+    os.replace(str(tmp), str(ruta))
+
+
+def leer_json(ruta, defecto=None):
+    try:
+        with open(str(ruta), encoding="utf-8") as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return defecto
+
+
+def escribir_texto(ruta, texto, modo=0o600):
+    ruta = Path(ruta)
+    ruta.parent.mkdir(parents=True, exist_ok=True)
+    tmp = ruta.with_name("." + ruta.name + ".tmp")
+    with open(str(tmp), "w", encoding="utf-8") as f:
+        f.write(texto)
+    os.chmod(str(tmp), modo)
+    os.replace(str(tmp), str(ruta))
+
+
+def fmt_bytes(n):
+    try:
+        n = float(n)
+    except (TypeError, ValueError):
+        return "-"
+    for unidad in ("B", "KB", "MB", "GB", "TB"):
+        if abs(n) < 1024 or unidad == "TB":
+            return ("{:.0f} {}" if unidad == "B" else "{:.1f} {}").format(n, unidad)
+        n /= 1024.0
+    return "-"
+
+
+def recortar(texto, maximo=600):
+    texto = (texto or "").strip()
+    return texto if len(texto) <= maximo else "..." + texto[-maximo:]
+
+
+def normalizar_email(email):
+    email = (email or "").strip().lower()
+    if email.count("@") != 1:
+        raise ErrorRC("Cuenta de correo no válida: {}".format(email or "(vacia)"))
+    local, dominio = email.split("@")
+    if not LOCAL_RE.match(local) or not DOMINIO_RE.match(dominio):
+        raise ErrorRC("Cuenta de correo no válida: {}".format(email))
+    return email
+
+
+def email_valido(email):
+    try:
+        normalizar_email(email)
+        return True
+    except ErrorRC:
+        return False
+
+
+# =============================================================================
+# Configuracion
+# =============================================================================
+def _parsear_env(texto):
+    datos = {}
+    for linea in texto.splitlines():
+        linea = linea.strip()
+        if not linea or linea.startswith("#"):
+            continue
+        if linea.startswith("export "):
+            linea = linea[7:].strip()
+        if "=" not in linea:
+            continue
+        clave, valor = linea.split("=", 1)
+        clave = clave.strip()
+        if not re.match(r"^[A-Z_][A-Z0-9_]*$", clave):
+            continue
+        try:
+            partes = shlex.split(valor, comments=True)
+        except ValueError:
+            continue
+        datos[clave] = partes[0] if partes else ""
+    return datos
+
+
+def leer_config():
+    cfg = dict(DEFAULTS)
+    try:
+        cfg.update({k: v for k, v in _parsear_env(CONFIG_FILE.read_text(encoding="utf-8")).items()
+                    if k in DEFAULTS})
+    except OSError:
+        pass
+    return cfg
+
+
+def escribir_config(cfg):
+    lineas = ["# Respaldo de Correo - configuración. Se edita desde WHM > Plugins > Respaldo de Correo."]
+    for clave in CLAVES:
+        lineas.append("{}={}".format(clave, shlex.quote(str(cfg.get(clave, DEFAULTS[clave])))))
+    CONF_DIR.mkdir(parents=True, exist_ok=True)
+    os.chmod(str(CONF_DIR), 0o700)
+    escribir_texto(CONFIG_FILE, "\n".join(lineas) + "\n", 0o600)
+
+
+def repositorio(cfg):
+    """Arma la URL del repositorio restic a partir de los campos de S3."""
+    bucket = cfg.get("S3_BUCKET", "").strip()
+    if not bucket:
+        return cfg.get("RESTIC_REPOSITORY", "").strip()
+    prefijo = cfg.get("S3_PREFIJO", "").strip().strip("/")
+    sufijo = bucket + ("/" + prefijo if prefijo else "")
+    if cfg.get("S3_PROVEEDOR") == "aws":
+        region = cfg.get("S3_REGION", "").strip()
+        host = "s3.{}.amazonaws.com".format(region) if region else "s3.amazonaws.com"
+        return "s3:{}/{}".format(host, sufijo)
+    endpoint = cfg.get("S3_ENDPOINT", "").strip().rstrip("/")
+    return "s3:{}/{}".format(endpoint, sufijo)
+
+
+def parsear_repositorio(repo):
+    """Intenta separar una URL de restic en los campos de S3 (para migrar)."""
+    m = re.match(r"^s3:(?:https://)?s3(?:[.-]([a-z0-9\-]+))?\.amazonaws\.com/([^/]+)(?:/(.+))?$", repo or "")
+    if m:
+        return {"S3_PROVEEDOR": "aws", "S3_REGION": m.group(1) or "", "S3_BUCKET": m.group(2),
+                "S3_PREFIJO": (m.group(3) or "").strip("/")}
+    m = re.match(r"^s3:(https?://[^/]+)/([^/]+)(?:/(.+))?$", repo or "")
+    if m:
+        return {"S3_PROVEEDOR": "otro", "S3_ENDPOINT": m.group(1), "S3_BUCKET": m.group(2),
+                "S3_PREFIJO": (m.group(3) or "").strip("/")}
+    return {}
+
+
+def configurado(cfg=None):
+    cfg = cfg or leer_config()
+    return bool(repositorio(cfg)) and PASSWORD_FILE.exists()
+
+
+def verificar_configurado(cfg):
+    if not repositorio(cfg):
+        raise ErrorRC("Falta configurar el almacenamiento S3 (pestaña Configuración).")
+    if not PASSWORD_FILE.exists():
+        raise ErrorRC("Falta la contraseña del repositorio ({}).".format(PASSWORD_FILE))
+
+
+def _entero(datos, clave, minimo, maximo, errores, etiqueta):
+    valor = str(datos.get(clave, "")).strip()
+    if not re.match(r"^[0-9]{1,7}$", valor) or not minimo <= int(valor) <= maximo:
+        errores.append("{} debe ser un número entre {} y {}".format(etiqueta, minimo, maximo))
+        return None
+    return str(int(valor))
+
+
+def actualizar_config(datos):
+    """Valida y guarda la configuración que manda la pantalla de WHM."""
+    cfg = leer_config()
+    errores = []
+
+    proveedor = datos.get("S3_PROVEEDOR", "aws")
+    if proveedor not in ("aws", "otro"):
+        errores.append("Proveedor de S3 no válido")
+    bucket = str(datos.get("S3_BUCKET", "")).strip()
+    if bucket and not BUCKET_RE.match(bucket):
+        errores.append("Nombre de bucket no válido (minúsculas, números, puntos y guiones)")
+    prefijo = str(datos.get("S3_PREFIJO", "")).strip().strip("/")
+    if prefijo and not PREFIJO_RE.match(prefijo):
+        errores.append("La carpeta dentro del bucket solo admite letras, números, . _ - y /")
+    region = str(datos.get("S3_REGION", "")).strip()
+    if not REGION_RE.match(region):
+        errores.append("Región no válida (ejemplo: us-west-1)")
+    endpoint = str(datos.get("S3_ENDPOINT", "")).strip()
+    if proveedor == "otro" and bucket and not ENDPOINT_RE.match(endpoint):
+        errores.append("El endpoint debe ser una URL como https://minio.midominio.com")
+    llave = str(datos.get("AWS_ACCESS_KEY_ID", "")).strip()
+    if llave and not LLAVE_RE.match(llave):
+        errores.append("Access Key no válida")
+    secreto = str(datos.get("AWS_SECRET_ACCESS_KEY", "")).strip()
+    if secreto and not LLAVE_RE.match(secreto):
+        errores.append("Secret Key no válida")
+    alerta = str(datos.get("ALERTA_EMAIL", "")).strip().lower()
+    if alerta and not email_valido(alerta):
+        errores.append("Correo de alertas no válido")
+    hora = str(datos.get("HORA_RESPALDO", "")).strip()
+    if not HORA_RE.match(hora):
+        errores.append("La hora debe tener el formato HH:MM (24 horas)")
+
+    numeros = {
+        "UMBRAL_CAIDA": _entero(datos, "UMBRAL_CAIDA", 5, 99, errores, "El porcentaje de alerta"),
+        "MIN_ALERTA_MB": _entero(datos, "MIN_ALERTA_MB", 0, 1000000, errores, "El tamaño mínimo para alertar"),
+        "KEEP_DAILY": _entero(datos, "KEEP_DAILY", 1, 3650, errores, "Los respaldos diarios"),
+        "KEEP_WEEKLY": _entero(datos, "KEEP_WEEKLY", 0, 520, errores, "Los respaldos semanales"),
+        "KEEP_MONTHLY": _entero(datos, "KEEP_MONTHLY", 0, 600, errores, "Los respaldos mensuales"),
+    }
+
+    entradas = datos.get("CUENTAS", [])
+    if not isinstance(entradas, list):
+        errores.append("Lista de cuentas no válida")
+        entradas = []
+    entradas_ok = []
+    for e in entradas:
+        e = str(e).strip().lower()
+        if e.startswith("@") and DOMINIO_RE.match(e[1:]):
+            entradas_ok.append(e)
+        elif email_valido(e):
+            entradas_ok.append(e)
+        else:
+            errores.append("Cuenta no válida en la lista: {}".format(e))
+
+    if errores:
+        raise ErrorRC("; ".join(errores))
+
+    cfg.update({
+        "S3_PROVEEDOR": proveedor, "S3_BUCKET": bucket, "S3_PREFIJO": prefijo,
+        "S3_REGION": region, "S3_ENDPOINT": endpoint if proveedor == "otro" else "",
+        "AWS_ACCESS_KEY_ID": llave, "ALERTA_EMAIL": alerta, "HORA_RESPALDO": hora,
+        "PROGRAMADO": "1" if datos.get("PROGRAMADO") in (True, "1", 1, "true") else "0",
+    })
+    if secreto:
+        cfg["AWS_SECRET_ACCESS_KEY"] = secreto
+    cfg.update(numeros)
+    repo_anterior = repositorio(leer_config())
+    if bucket:
+        cfg["RESTIC_REPOSITORY"] = repositorio(cfg)
+    escribir_config(cfg)
+    escribir_cuentas_cfg(entradas_ok)
+    actualizar_cron(cfg)
+    if repositorio(cfg) != repo_anterior:
+        try:
+            REPO_FILE.unlink()
+        except OSError:
+            pass
+    log("Configuración actualizada desde WHM")
+    return cfg
+
+
+def asegurar_password():
+    """Crea la contraseña del repositorio si no existe. Nunca la reemplaza."""
+    if PASSWORD_FILE.exists():
+        return False
+    CONF_DIR.mkdir(parents=True, exist_ok=True)
+    os.chmod(str(CONF_DIR), 0o700)
+    escribir_texto(PASSWORD_FILE, secrets.token_urlsafe(32) + "\n", 0o600)
+    return True
+
+
+def migrar_desde(dir_viejo):
+    """Importa la configuración de los scripts manuales anteriores."""
+    viejo = Path(dir_viejo)
+    if not viejo.is_dir():
+        return "No hay configuración anterior en {}".format(viejo)
+    hechos = []
+    if not PASSWORD_FILE.exists() and (viejo / "restic-password").exists():
+        CONF_DIR.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(str(viejo / "restic-password"), str(PASSWORD_FILE))
+        os.chmod(str(PASSWORD_FILE), 0o600)
+        hechos.append("contraseña del repositorio")
+    if not CONFIG_FILE.exists() and (viejo / "env").exists():
+        anterior = _parsear_env((viejo / "env").read_text(encoding="utf-8"))
+        cfg = dict(DEFAULTS)
+        cfg.update({k: v for k, v in anterior.items() if k in DEFAULTS})
+        cfg.update(parsear_repositorio(cfg.get("RESTIC_REPOSITORY", "")))
+        escribir_config(cfg)
+        hechos.append("configuración de S3, alertas y retención")
+    if not CUENTAS_FILE.exists() and (viejo / "cuentas.txt").exists():
+        shutil.copy2(str(viejo / "cuentas.txt"), str(CUENTAS_FILE))
+        os.chmod(str(CUENTAS_FILE), 0o600)
+        hechos.append("lista de cuentas")
+    return "Migrado: " + ", ".join(hechos) if hechos else "Nada que migrar"
+
+
+# =============================================================================
+# Buzones de cPanel
+# =============================================================================
+def dominios_usuarios():
+    """{dominio: usuario_cpanel} a partir de /etc/userdomains."""
+    mapa = {}
+    try:
+        lineas = USERDOMAINS.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return mapa
+    for linea in lineas:
+        if ":" not in linea:
+            continue
+        dominio, usuario = [x.strip() for x in linea.split(":", 1)]
+        dominio = dominio.lower()
+        if usuario in ("", "nobody") or not DOMINIO_RE.match(dominio) or not USUARIO_RE.match(usuario):
+            continue
+        mapa[dominio] = usuario
+    return mapa
+
+
+def usuario_de_dominio(dominio):
+    usuario = dominios_usuarios().get(dominio)
+    if usuario:
+        return usuario
+    try:
+        r = subprocess.run(["/scripts/whoowns", dominio], stdout=subprocess.PIPE,
+                           stderr=subprocess.PIPE, encoding="utf-8", errors="replace", timeout=30)
+        usuario = r.stdout.strip()
+        if r.returncode == 0 and USUARIO_RE.match(usuario):
+            return usuario
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+    raise ErrorRC("No se encontró la cuenta de cPanel del dominio {}".format(dominio))
+
+
+def home_de(usuario):
+    try:
+        return Path(pwd.getpwnam(usuario).pw_dir)
+    except KeyError:
+        raise ErrorRC("El usuario de sistema {} no existe".format(usuario))
+
+
+def ruta_buzon(email):
+    email = normalizar_email(email)
+    cuenta, dominio = email.split("@")
+    usuario = usuario_de_dominio(dominio)
+    return usuario, home_de(usuario) / "mail" / dominio / cuenta
+
+
+def listar_buzones():
+    """{dominio: [cuentas]} con los buzones que existen en el servidor."""
+    resultado = {}
+    for dominio, usuario in sorted(dominios_usuarios().items()):
+        try:
+            base = home_de(usuario) / "mail" / dominio
+        except ErrorRC:
+            continue
+        if not base.is_dir():
+            continue
+        cuentas = sorted(p.name.lower() for p in base.iterdir()
+                         if p.is_dir() and not p.is_symlink() and LOCAL_RE.match(p.name))
+        if cuentas:
+            resultado[dominio] = cuentas
+    return resultado
+
+
+def leer_cuentas_cfg():
+    try:
+        lineas = CUENTAS_FILE.read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return []
+    entradas = []
+    for linea in lineas:
+        linea = linea.split("#", 1)[0].strip().lower()
+        if not linea:
+            continue
+        if (linea.startswith("@") and DOMINIO_RE.match(linea[1:])) or email_valido(linea):
+            if linea not in entradas:
+                entradas.append(linea)
+    return entradas
+
+
+def escribir_cuentas_cfg(entradas):
+    texto = ("# Cuentas a respaldar: una por línea, o @dominio para todas las cuentas\n"
+             "# del dominio (incluye las que se creen después).\n")
+    texto += "".join(e + "\n" for e in entradas)
+    escribir_texto(CUENTAS_FILE, texto, 0o600)
+
+
+def resolver_cuentas(entradas=None, buzones=None):
+    entradas = leer_cuentas_cfg() if entradas is None else entradas
+    buzones = listar_buzones() if buzones is None else buzones
+    cuentas = []
+    for e in entradas:
+        if e.startswith("@"):
+            dominio = e[1:]
+            cuentas.extend("{}@{}".format(c, dominio) for c in buzones.get(dominio, []))
+        else:
+            cuentas.append(e)
+    return sorted(set(cuentas))
+
+
+def tamano(ruta):
+    try:
+        r = subprocess.run(["du", "-sb", str(ruta)], stdout=subprocess.PIPE,
+                           stderr=subprocess.DEVNULL, encoding="utf-8", errors="replace", timeout=600)
+        return int(r.stdout.split()[0])
+    except (OSError, ValueError, IndexError, subprocess.TimeoutExpired):
+        total = 0
+        for raiz, _dirs, archivos in os.walk(str(ruta)):
+            for a in archivos:
+                try:
+                    total += os.lstat(os.path.join(raiz, a)).st_size
+                except OSError:
+                    pass
+        return total
+
+
+# =============================================================================
+# restic
+# =============================================================================
+def entorno_restic(cfg=None):
+    cfg = cfg or leer_config()
+    env = {
+        "PATH": PATH_SEGURO, "HOME": "/root", "LANG": "C.UTF-8",
+        "RESTIC_REPOSITORY": repositorio(cfg),
+        "RESTIC_PASSWORD_FILE": str(PASSWORD_FILE),
+        "RESTIC_CACHE_DIR": str(CACHE_DIR),
+        "AWS_ACCESS_KEY_ID": cfg.get("AWS_ACCESS_KEY_ID", ""),
+        "AWS_SECRET_ACCESS_KEY": cfg.get("AWS_SECRET_ACCESS_KEY", ""),
+    }
+    if cfg.get("S3_REGION"):
+        env["AWS_DEFAULT_REGION"] = cfg["S3_REGION"]
+    return env
+
+
+def restic(args, cfg=None, timeout=None):
+    try:
+        return subprocess.run(["restic"] + list(args), env=entorno_restic(cfg),
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                              encoding="utf-8", errors="replace", timeout=timeout)
+    except FileNotFoundError:
+        raise ErrorRC("restic no está instalado en el servidor")
+    except subprocess.TimeoutExpired:
+        raise ErrorRC("restic no respondió a tiempo (revisa la conexión con el S3)")
+
+
+def version_restic():
+    try:
+        r = subprocess.run(["restic", "version"], stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                           encoding="utf-8", errors="replace", timeout=20, env={"PATH": PATH_SEGURO})
+        return r.stdout.strip().split(" compiled")[0] if r.returncode == 0 else ""
+    except (OSError, subprocess.TimeoutExpired):
+        return ""
+
+
+def _error_restic(r):
+    texto = recortar((r.stderr or "") + "\n" + (r.stdout or ""))
+    if "AccessDenied" in texto or "SignatureDoesNotMatch" in texto or "InvalidAccessKeyId" in texto:
+        return "El S3 rechazó las llaves de acceso. Revisa Access Key, Secret Key y permisos del bucket. " + texto
+    if "wrong password" in texto:
+        return "La contraseña del repositorio no coincide con la de este repositorio. " + texto
+    if "NoSuchBucket" in texto:
+        return "El bucket no existe. Créalo primero en tu proveedor de S3. " + texto
+    return texto or "restic terminó con código {}".format(r.returncode)
+
+
+def probar_repositorio(cfg=None):
+    cfg = cfg or leer_config()
+    verificar_configurado(cfg)
+    r = restic(["cat", "config"], cfg, timeout=90)
+    texto = (r.stderr or "") + (r.stdout or "")
+    if r.returncode == 0:
+        res = {"conecta": True, "inicializado": True, "mensaje": "Conexión correcta. El repositorio está listo."}
+    elif r.returncode == 10 or "does not exist" in texto or "Is there a repository" in texto:
+        res = {"conecta": True, "inicializado": False,
+               "mensaje": "Conecta con el S3, pero el repositorio todavía no está inicializado."}
+    else:
+        res = {"conecta": False, "inicializado": False, "mensaje": _error_restic(r)}
+    res["fecha"] = ahora_iso()
+    res["repositorio"] = repositorio(cfg)
+    escribir_json(REPO_FILE, res)
+    return res
+
+
+def inicializar_repositorio():
+    cfg = leer_config()
+    verificar_configurado(cfg)
+    estado = probar_repositorio(cfg)
+    if estado["inicializado"]:
+        return estado
+    if not estado["conecta"]:
+        raise ErrorRC(estado["mensaje"])
+    r = restic(["init"], cfg, timeout=180)
+    if r.returncode != 0:
+        raise ErrorRC(_error_restic(r))
+    log("Repositorio inicializado: {}".format(repositorio(cfg)))
+    return probar_repositorio(cfg)
+
+
+def _fecha_local(iso):
+    """Convierte la fecha de restic (RFC 3339 con nanosegundos) a hora local."""
+    m = re.match(r"^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.\d+)?(Z|[+-]\d{2}:\d{2})$",
+                 (iso or "").strip())
+    if not m:
+        return None
+    zona = m.group(7)
+    if zona == "Z":
+        tz = dt.timezone.utc
+    else:
+        desfase = dt.timedelta(hours=int(zona[1:3]), minutes=int(zona[4:6]))
+        tz = dt.timezone(-desfase if zona[0] == "-" else desfase)
+    try:
+        return dt.datetime(*[int(x) for x in m.groups()[:6]], tzinfo=tz).astimezone()
+    except ValueError:
+        return None
+
+
+def snapshots(email):
+    email = normalizar_email(email)
+    cfg = leer_config()
+    verificar_configurado(cfg)
+    r = restic(["snapshots", "--json", "--tag", email], cfg, timeout=180)
+    if r.returncode != 0:
+        raise ErrorRC(_error_restic(r))
+    lista = []
+    for s in json.loads(r.stdout or "[]") or []:
+        fecha = _fecha_local(s.get("time", ""))
+        resumen = s.get("summary") or {}
+        lista.append({
+            "id": s.get("id", ""), "short_id": s.get("short_id") or s.get("id", "")[:8],
+            "fecha": fecha.strftime("%Y-%m-%d %H:%M") if fecha else s.get("time", ""),
+            "fecha_iso": fecha.isoformat(timespec="seconds") if fecha else "",
+            "tam": resumen.get("total_bytes_processed"),
+            "archivos": resumen.get("total_files_processed"),
+        })
+    lista.sort(key=lambda x: x["fecha_iso"], reverse=True)
+    return lista
+
+
+# =============================================================================
+# Respaldo
+# =============================================================================
+def archivo_estado(email):
+    return ESTADO_DIR / "{}.json".format(normalizar_email(email))
+
+
+def leer_estado(email):
+    return leer_json(archivo_estado(email))
+
+
+def estados_guardados():
+    if not ESTADO_DIR.is_dir():
+        return []
+    return sorted(p.stem for p in ESTADO_DIR.glob("*.json") if email_valido(p.stem))
+
+
+def enviar_alerta(cfg, asunto, cuerpo):
+    destino = cfg.get("ALERTA_EMAIL", "").strip()
+    if not destino:
+        return
+    msg = EmailMessage()
+    msg["To"] = destino
+    msg["From"] = "Respaldo de correo <root@{}>".format(socket.getfqdn())
+    msg["Subject"] = "[Respaldo de correo] {}".format(asunto)
+    msg.set_content(cuerpo + "\n\n-- \nWHM > Plugins > Respaldo de Correo ({})\n".format(socket.getfqdn()))
+    try:
+        subprocess.run(["/usr/sbin/sendmail", "-t", "-oi"], input=msg.as_bytes(),
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=60)
+    except (OSError, subprocess.TimeoutExpired):
+        log("AVISO no se pudo enviar el correo de alerta a {}".format(destino))
+
+
+def respaldar_cuenta(email, cfg):
+    email = normalizar_email(email)
+    anterior = leer_estado(email) or {}
+    previo = int(anterior.get("tam") or 0)
+    estado = {"email": email, "fecha": ahora_iso(), "ultimo_ok": anterior.get("ultimo_ok", ""),
+              "tam": previo, "tam_previo": previo, "resultado": "ERROR", "mensaje": ""}
+    try:
+        _usuario, ruta = ruta_buzon(email)
+        if not ruta.is_dir():
+            raise ErrorRC("No existe el buzón ({})".format(ruta))
+        tam = tamano(ruta)
+        r = restic(["backup", str(ruta), "--tag", email, "--quiet"], cfg)
+        mensajes = []
+        if r.returncode == 3:
+            mensajes.append("Algunos archivos cambiaron durante el respaldo (normal si estaba llegando correo).")
+        elif r.returncode != 0:
+            raise ErrorRC(_error_restic(r))
+
+        estado.update({"tam": tam, "resultado": "OK", "ultimo_ok": ahora_iso()})
+        umbral = int(cfg.get("UMBRAL_CAIDA") or 50)
+        minimo = int(cfg.get("MIN_ALERTA_MB") or 0) * 1024 * 1024
+        if previo > minimo and tam < previo * (100 - umbral) / 100.0:
+            estado["resultado"] = "ALERTA"
+            mensajes.insert(0, "El buzón bajó de {} a {} desde el respaldo anterior.".format(
+                fmt_bytes(previo), fmt_bytes(tam)))
+            enviar_alerta(cfg, "El buzón {} se redujo mucho".format(email),
+                          "El buzón {} pasó de {} a {} desde el respaldo anterior.\n\n"
+                          "Si no fue intencional, los respaldos anteriores siguen disponibles en\n"
+                          "WHM > Plugins > Respaldo de Correo > Restaurar.".format(
+                              email, fmt_bytes(previo), fmt_bytes(tam)))
+
+        if estado["resultado"] == "ALERTA":
+            # Si el buzon se redujo de golpe no se borra ningun respaldo anterior en esta corrida.
+            mensajes.append("No se aplicó la retención en esta corrida para conservar todos los respaldos anteriores.")
+        else:
+            rf = restic(["forget", "--tag", email, "--quiet",
+                         "--keep-daily", cfg["KEEP_DAILY"], "--keep-weekly", cfg["KEEP_WEEKLY"],
+                         "--keep-monthly", cfg["KEEP_MONTHLY"]], cfg)
+            if rf.returncode != 0:
+                mensajes.append("No se pudo aplicar la retención: " + _error_restic(rf))
+        estado["mensaje"] = " ".join(mensajes)
+    except ErrorRC as e:
+        estado["mensaje"] = str(e)
+    except Exception as e:  # noqa: BLE001 - se registra y se sigue con la siguiente cuenta
+        log_excepcion("respaldo de " + email)
+        estado["mensaje"] = "Error inesperado: {}".format(e)
+    escribir_json(archivo_estado(email), estado)
+    log("{} {} ({}) {}".format(estado["resultado"], email, fmt_bytes(estado["tam"]), estado["mensaje"]).rstrip())
+    return estado
+
+
+class Candado:
+    """Evita que dos respaldos corran al mismo tiempo (el segundo espera)."""
+
+    def __enter__(self):
+        STATE_DIR.mkdir(parents=True, exist_ok=True)
+        self.f = open(str(LOCK_FILE), "w")
+        try:
+            fcntl.flock(self.f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            log("Hay otro respaldo en curso; esperando turno...")
+            fcntl.flock(self.f, fcntl.LOCK_EX)
+        return self
+
+    def __exit__(self, *exc):
+        fcntl.flock(self.f, fcntl.LOCK_UN)
+        self.f.close()
+
+
+def ejecutar_respaldo(cuentas=None, programado=False):
+    """Respalda las cuentas indicadas o, si no se indican, las de cuentas.txt."""
+    cfg = leer_config()
+    verificar_configurado(cfg)
+    todas = not cuentas
+    with Candado():
+        restic(["unlock", "--quiet"], cfg, timeout=120)
+        lista = resolver_cuentas() if todas else sorted({normalizar_email(c) for c in cuentas})
+        if not lista:
+            raise ErrorRC("No hay cuentas seleccionadas para respaldar (pestaña Configuración).")
+        inicio = ahora_iso()
+        log("Inicio de respaldo {} de {} cuenta(s)".format("programado" if programado else "manual", len(lista)))
+        resultados = [respaldar_cuenta(c, cfg) for c in lista]
+        fallas = [r["email"] for r in resultados if r["resultado"] == "ERROR"]
+        alertas = [r["email"] for r in resultados if r["resultado"] == "ALERTA"]
+
+        mantenimiento = ""
+        if programado and ahora().isoweekday() == 7:
+            log("Mantenimiento semanal: prune y check del repositorio")
+            for paso in (["prune", "--quiet"], ["check", "--quiet"]):
+                r = restic(paso, cfg)
+                if r.returncode != 0:
+                    fallas.append("(mantenimiento: {})".format(paso[0]))
+                    log("ERROR mantenimiento {}: {}".format(paso[0], _error_restic(r)))
+            mantenimiento = "prune y check"
+
+        if fallas:
+            detalle = "\n".join("- {}: {}".format(r["email"], r["mensaje"])
+                                for r in resultados if r["resultado"] == "ERROR")
+            enviar_alerta(cfg, "Fallaron {} respaldo(s)".format(len(fallas)),
+                          "Estas cuentas no se pudieron respaldar:\n\n{}\n\nRevisa el registro en "
+                          "WHM > Plugins > Respaldo de Correo > Registro.".format(detalle or ", ".join(fallas)))
+        if todas:
+            escribir_json(ULTIMA_FILE, {
+                "inicio": inicio, "fin": ahora_iso(), "programado": programado,
+                "cuentas": len(lista), "ok": len(lista) - len([f for f in fallas if "@" in f]),
+                "fallas": fallas, "alertas": alertas, "mantenimiento": mantenimiento,
+            })
+        log("Fin de respaldo: {} cuenta(s), {} con error, {} con alerta".format(
+            len(lista), len(fallas), len(alertas)))
+        return {"cuentas": len(lista), "fallas": fallas, "alertas": alertas}
+
+
+# =============================================================================
+# Restauracion
+# =============================================================================
+def _chown_recursivo(raiz, usuario):
+    info = pwd.getpwnam(usuario)
+    for actual, dirs, archivos in os.walk(str(raiz)):
+        os.lchown(actual, info.pw_uid, info.pw_gid)
+        for nombre in dirs + archivos:
+            os.lchown(os.path.join(actual, nombre), info.pw_uid, info.pw_gid)
+
+
+def _dovecot(programa, args, timeout=None):
+    return subprocess.run([programa] + list(args), stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                          encoding="utf-8", errors="replace", timeout=timeout,
+                          env={"PATH": PATH_SEGURO, "LANG": "C.UTF-8"})
+
+
+def _prefijo_dovecot(email, doveadm):
+    """Prefijo del namespace de la bandeja de entrada ("INBOX." en cPanel)."""
+    try:
+        r = _dovecot(doveadm, ["mailbox", "list", "-u", email], timeout=60)
+        for nombre in r.stdout.split():
+            for sep in (".", "/"):
+                if nombre.startswith("INBOX" + sep):
+                    return "INBOX" + sep
+        doveconf = shutil.which("doveconf", path=PATH_SEGURO)
+        if doveconf:
+            r = _dovecot(doveconf, ["-h", "namespace/inbox/prefix"], timeout=30)
+            if r.returncode == 0:
+                return r.stdout.strip()
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+    return "INBOX."
+
+
+def restaurar(email, snap):
+    """Restaura un snapshot en la carpeta "Restaurado-FECHA" del buzón."""
+    email = normalizar_email(email)
+    cfg = leer_config()
+    verificar_configurado(cfg)
+    usuario, _ruta = ruta_buzon(email)
+    if snap == "latest":
+        r = restic(["snapshots", "--json", "--tag", email, "--latest", "1"], cfg, timeout=180)
+    elif SNAP_RE.match(snap or ""):
+        r = restic(["snapshots", "--json", snap], cfg, timeout=180)
+    else:
+        raise ErrorRC("Identificador de respaldo no válido")
+    if r.returncode != 0:
+        raise ErrorRC(_error_restic(r))
+    lista = json.loads(r.stdout or "[]") or []
+    if not lista:
+        raise ErrorRC("No se encontró ese respaldo")
+    s = lista[-1]
+    if email not in (s.get("tags") or []):
+        raise ErrorRC("Ese respaldo no pertenece a {}".format(email))
+    sid = s.get("short_id") or s["id"][:8]
+    fecha = _fecha_local(s.get("time", ""))
+    etiqueta = fecha.strftime("%Y-%m-%d_%H%M") if fecha else sid
+    carpeta = "Restaurado-{}".format(etiqueta)
+    ruta_snap = (s.get("paths") or [""])[0]
+
+    tmp = home_de(usuario) / ".respaldo-correo-restaura-{}-{}".format(sid, os.getpid())
+    log("Restaurando {} snapshot {} ({}) en la carpeta {}".format(email, sid, etiqueta, carpeta))
+    try:
+        tmp.mkdir(mode=0o700)
+        rr = restic(["restore", s["id"], "--target", str(tmp)], cfg)
+        if rr.returncode != 0:
+            raise ErrorRC("No se pudo descargar el respaldo: " + _error_restic(rr))
+        origen = tmp / ruta_snap.lstrip("/")
+        if not origen.is_dir():
+            raise ErrorRC("El respaldo no contiene la carpeta del buzón ({})".format(ruta_snap))
+        _chown_recursivo(tmp, usuario)
+        formato = "mdbox" if (origen / "storage").is_dir() else "maildir"
+        doveadm = shutil.which("doveadm", path=PATH_SEGURO) or "doveadm"
+        # cPanel guarda las carpetas bajo el prefijo "INBOX." (Maildir++). Se prueba
+        # primero el prefijo detectado y, si Dovecot no puede crear la carpeta, los demas.
+        detectado = _prefijo_dovecot(email, doveadm)
+        # Si ese respaldo ya se restauro antes, usar otro nombre para no duplicar correos.
+        try:
+            existentes = set(_dovecot(doveadm, ["mailbox", "list", "-u", email], timeout=60).stdout.split())
+        except (OSError, subprocess.TimeoutExpired):
+            existentes = set()
+        base, n = carpeta, 2
+        while detectado + carpeta in existentes:
+            carpeta = "{}-{}".format(base, n)
+            n += 1
+        intentos = [detectado] + [p for p in ("INBOX.", "INBOX/", "") if p != detectado]
+        errores = []
+        for prefijo in intentos:
+            d = _dovecot(doveadm, ["import", "-u", email, "-s", "{}:{}".format(formato, origen),
+                                   prefijo + carpeta, "all"])
+            if d.returncode == 0:
+                break
+            salida = d.stderr + d.stdout
+            errores.append(salida)
+            if "can't be created" not in salida and "not found" not in salida.lower():
+                break  # otro tipo de error: no tiene caso probar otro prefijo
+        else:
+            d = None
+        if d is None or d.returncode != 0:
+            raise ErrorRC("doveadm import falló: " + recortar(errores[-1] if errores else ""))
+    finally:
+        shutil.rmtree(str(tmp), ignore_errors=True)
+    log("OK restauración de {} ({}) en la carpeta {}".format(email, sid, carpeta))
+    return {"email": email, "snapshot": sid, "fecha": fecha.strftime("%Y-%m-%d %H:%M") if fecha else "",
+            "carpeta": carpeta}
+
+
+# =============================================================================
+# Programacion (cron)
+# =============================================================================
+def actualizar_cron(cfg=None):
+    cfg = cfg or leer_config()
+    m = HORA_RE.match(cfg.get("HORA_RESPALDO", ""))
+    lineas = ["# Generado por el plugin Respaldo de Correo (WHM). Se cambia desde la pantalla del plugin.",
+              "SHELL=/bin/bash", "LANG=C.UTF-8", "PATH=" + PATH_SEGURO]
+    if cfg.get("PROGRAMADO") == "1" and m:
+        lineas.append("{} {} * * * root {} respaldar --programado >/dev/null 2>&1".format(
+            int(m.group(2)), int(m.group(1)), BIN))
+    else:
+        lineas.append("# El respaldo programado está desactivado.")
+    escribir_texto(CRON_FILE, "\n".join(lineas) + "\n", 0o644)
+
+
+def proxima_ejecucion(cfg=None):
+    cfg = cfg or leer_config()
+    m = HORA_RE.match(cfg.get("HORA_RESPALDO", ""))
+    if cfg.get("PROGRAMADO") != "1" or not m:
+        return ""
+    ya = ahora()
+    prox = ya.replace(hour=int(m.group(1)), minute=int(m.group(2)), second=0, microsecond=0)
+    if prox <= ya:
+        prox += dt.timedelta(days=1)
+    return prox.isoformat(timespec="minutes")
+
+
+# =============================================================================
+# Trabajos en segundo plano (para la pantalla de WHM)
+# =============================================================================
+def _ruta_trabajo(jid, ext="json"):
+    if not JOB_RE.match(jid or ""):
+        raise ErrorRC("Trabajo no válido")
+    return JOBS_DIR / "{}.{}".format(jid, ext)
+
+
+def trabajos_activos():
+    activos = []
+    for t in trabajos_recientes(30):
+        if t.get("estado") in ("en_cola", "ejecutando"):
+            activos.append(t)
+    return activos
+
+
+def nuevo_trabajo(tipo, params):
+    if tipo not in ("respaldo", "restauracion"):
+        raise ErrorRC("Tipo de trabajo no válido")
+    for t in trabajos_activos():
+        if t.get("tipo") == tipo and t.get("params") == params:
+            return t  # ya hay uno igual en curso
+    jid = "{}-{}".format(ahora().strftime("%Y%m%d-%H%M%S"), secrets.token_hex(3))
+    trabajo = {"id": jid, "tipo": tipo, "params": params, "estado": "en_cola", "creado": ahora_iso()}
+    escribir_json(_ruta_trabajo(jid), trabajo)
+    env = {"PATH": PATH_SEGURO, "HOME": "/root", "LANG": "C.UTF-8"}
+    cmd = [BIN, "trabajo", jid]
+    if shutil.which("systemd-run", path=PATH_SEGURO) and Path("/run/systemd/system").is_dir():
+        r = subprocess.run(["systemd-run", "--quiet", "--collect",
+                            "--unit=respaldo-correo-{}".format(jid)] + cmd, env=env,
+                           stdout=subprocess.PIPE, stderr=subprocess.PIPE, encoding="utf-8", errors="replace", timeout=60)
+        if r.returncode != 0:
+            trabajo.update({"estado": "error", "mensaje": "No se pudo iniciar: " + recortar(r.stderr)})
+            escribir_json(_ruta_trabajo(jid), trabajo)
+            raise ErrorRC(trabajo["mensaje"])
+    else:
+        subprocess.Popen(cmd, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                         stderr=subprocess.DEVNULL, start_new_session=True, close_fds=True)
+    _limpiar_trabajos()
+    return trabajo
+
+
+def _limpiar_trabajos(conservar=60):
+    if not JOBS_DIR.is_dir():
+        return
+    todos = sorted(JOBS_DIR.glob("*.json"), reverse=True)
+    for viejo in todos[conservar:]:
+        for ext in ("json", "log"):
+            try:
+                viejo.with_suffix("." + ext).unlink()
+            except OSError:
+                pass
+
+
+def leer_trabajo(jid, lineas_log=60):
+    t = leer_json(_ruta_trabajo(jid))
+    if not t:
+        raise ErrorRC("No existe ese trabajo")
+    try:
+        texto = _ruta_trabajo(jid, "log").read_text(encoding="utf-8", errors="replace")
+        t["log"] = "\n".join(texto.splitlines()[-lineas_log:])
+    except OSError:
+        t["log"] = ""
+    return t
+
+
+def trabajos_recientes(n=20):
+    if not JOBS_DIR.is_dir():
+        return []
+    res = []
+    for p in sorted(JOBS_DIR.glob("*.json"), reverse=True)[:n]:
+        t = leer_json(p)
+        if t:
+            res.append(t)
+    return res
+
+
+def ejecutar_trabajo(jid):
+    ruta = _ruta_trabajo(jid)
+    t = leer_json(ruta)
+    if not t:
+        raise ErrorRC("No existe el trabajo {}".format(jid))
+    salida = os.open(str(_ruta_trabajo(jid, "log")), os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+    os.dup2(salida, 1)
+    os.dup2(salida, 2)
+    _stdout_utf8()
+    global ECO
+    ECO = True
+    t.update({"estado": "ejecutando", "inicio": ahora_iso(), "pid": os.getpid()})
+    escribir_json(ruta, t)
+    try:
+        p = t.get("params") or {}
+        if t["tipo"] == "respaldo":
+            res = ejecutar_respaldo(p.get("cuentas") or None, programado=False)
+            t["resultado"] = res
+            t["estado"] = "error" if res["fallas"] else "ok"
+            t["mensaje"] = "{} cuenta(s) respaldada(s){}{}".format(
+                res["cuentas"] - len(res["fallas"]),
+                ", {} con error".format(len(res["fallas"])) if res["fallas"] else "",
+                ", {} con alerta".format(len(res["alertas"])) if res["alertas"] else "")
+        else:
+            res = restaurar(p.get("email", ""), p.get("snapshot", ""))
+            t["resultado"] = res
+            t["estado"] = "ok"
+            t["mensaje"] = "Restaurado en la carpeta {} del buzón {}".format(res["carpeta"], res["email"])
+    except ErrorRC as e:
+        t.update({"estado": "error", "mensaje": str(e)})
+        log("ERROR {}: {}".format(t["tipo"], e))
+    except Exception as e:  # noqa: BLE001
+        log_excepcion("trabajo " + jid)
+        t.update({"estado": "error", "mensaje": "Error inesperado: {}".format(e)})
+    t["fin"] = ahora_iso()
+    escribir_json(ruta, t)
+    return 0 if t["estado"] == "ok" else 1
+
+
+# =============================================================================
+# Linea de comandos
+# =============================================================================
+AYUDA = """Respaldo de Correo {v} (restic + cPanel)
+
+Uso: respaldo-correo <comando> [opciones]
+
+  respaldar [cuenta@dominio ...]   Respalda esas cuentas, o las configuradas si no se indica ninguna
+  snapshots cuenta@dominio         Lista los respaldos de una cuenta
+  restaurar cuenta@dominio ID      Restaura un respaldo (ID o 'latest') en la carpeta Restaurado-...
+  cuentas                          Lista los buzones del servidor y los que se respaldan
+  probar                           Prueba la conexion con el repositorio S3
+  inicializar                      Inicializa el repositorio en el S3 (solo la primera vez)
+  cron                             Regenera {cron} con el horario configurado
+  migrar [carpeta]                 Importa la configuracion de los scripts manuales anteriores
+  version                          Muestra la version
+"""
+
+
+def main(argv):
+    global ECO
+    ECO = True
+    _stdout_utf8()
+    if not argv or argv[0] in ("-h", "--help", "ayuda"):
+        print(AYUDA.format(v=VERSION, cron=CRON_FILE))
+        return 0
+    if os.geteuid() != 0:
+        print("Debe ejecutarse como root", file=sys.stderr)
+        return 1
+    cmd, args = argv[0], argv[1:]
+    try:
+        if cmd == "respaldar":
+            programado = "--programado" in args
+            cuentas = [a for a in args if not a.startswith("--")]
+            res = ejecutar_respaldo(cuentas or None, programado=programado)
+            return 1 if res["fallas"] else 0
+        if cmd == "snapshots" and len(args) == 1:
+            for s in snapshots(args[0]):
+                print("{}  {}  {}".format(s["short_id"], s["fecha"], fmt_bytes(s["tam"]) if s["tam"] else ""))
+            return 0
+        if cmd == "restaurar" and len(args) == 2:
+            res = restaurar(args[0], args[1])
+            print("Listo: revisa la carpeta '{}' en el buzón {}".format(res["carpeta"], res["email"]))
+            return 0
+        if cmd == "cuentas":
+            seleccion = set(resolver_cuentas())
+            for dominio, cuentas in listar_buzones().items():
+                for c in cuentas:
+                    email = "{}@{}".format(c, dominio)
+                    print("{} {}".format("[x]" if email in seleccion else "[ ]", email))
+            return 0
+        if cmd == "probar":
+            res = probar_repositorio()
+            print(res["mensaje"])
+            return 0 if res["inicializado"] else 1
+        if cmd == "inicializar":
+            print(inicializar_repositorio()["mensaje"])
+            return 0
+        if cmd == "cron":
+            actualizar_cron()
+            print("Programacion actualizada en {}".format(CRON_FILE))
+            return 0
+        if cmd == "migrar":
+            print(migrar_desde(args[0] if args else "/root/.config/respaldo-correo"))
+            return 0
+        if cmd == "trabajo" and len(args) == 1:
+            return ejecutar_trabajo(args[0])
+        if cmd == "version":
+            print(VERSION)
+            return 0
+        print(AYUDA.format(v=VERSION, cron=CRON_FILE), file=sys.stderr)
+        return 2
+    except ErrorRC as e:
+        log("ERROR: {}".format(e))
+        return 1
