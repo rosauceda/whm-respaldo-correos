@@ -85,3 +85,7 @@ bash /usr/local/respaldo-correo/uninstall.sh --purgar   # borra todo (deja una c
 ```
 
 Desinstalar nunca borra los respaldos que están en el S3.
+
+## Licencia
+
+MIT. Consulta el archivo [LICENSE](LICENSE).
