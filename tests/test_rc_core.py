@@ -53,11 +53,11 @@ class ResticFalso:
     `respuestas[comando]` reemplaza la respuesta de un comando: un resultado, o una
     funcion que recibe los argumentos y regresa un resultado (o None para seguir normal).
     `codigo_backup` y `err_backup` definen como termina `backup`; con 0 y 3 el respaldo
-    se guarda, como en restic."""
+    se guarda, como en restic. `ids` fija los IDs de los siguientes respaldos."""
 
     def __init__(self):
         self.repos, self.llamadas, self.respuestas = {}, [], {}
-        self.codigo_backup, self.err_backup, self.contador = 0, "", 0
+        self.codigo_backup, self.err_backup, self.contador, self.ids = 0, "", 0, []
 
     def snaps(self, bucket=BUCKET):
         return self.repos.setdefault(bucket, [])
@@ -80,7 +80,7 @@ class ResticFalso:
         if self.codigo_backup not in (0, 3):
             return R(self.codigo_backup, self.err_backup)
         self.contador += 1
-        sid = "{:08x}{:056x}".format(0xC0FFEE00 + self.contador, self.contador)
+        sid = self.ids.pop(0) if self.ids else "{:08x}{:056x}".format(0xC0FFEE00 + self.contador, self.contador)
         snaps.append({"id": sid, "short_id": sid[:8], "time": rc.ahora().isoformat(),
                       "tags": [args[args.index("--tag") + 1]], "paths": [args[1]]})
         return R(self.codigo_backup, self.err_backup, "Files: 1 new\nsnapshot {} saved\n".format(sid[:8]))
@@ -347,6 +347,48 @@ class TestConfirmarPendientes(Base):
             rc.escribir_json(rc.PENDIENTES_FILE, registro)
             self.confirmar()
             self.assertEqual([s["tags"] for s in self.restic.snaps()], [["incompleto:" + ANA]] * 2)
+            self.assertEqual(rc._leer_registro(), {})
+
+    def reintentos_con_el_mismo_prefijo(self, no_se_etiqueta):
+        """Un parcial y un completo de la misma cuenta con el mismo ID corto quedan
+        pendientes; al reconfirmar solo uno se puede etiquetar. En el siguiente intento,
+        el que quedo no debe tomar la etiqueta de completo."""
+        parcial, completo = "deadbeef" + "1" * 56, "deadbeef" + "2" * 56
+        self.restic.ids = [parcial, completo]
+        self.restic.respuestas["tag"] = R(1, "Fatal: lock")
+        self.restic.codigo_backup, self.restic.err_backup = 3, TestRespaldo.CARPETA
+        rc.respaldar_cuenta(ANA, rc.leer_config())
+        self.confirmar()
+        self.restic.codigo_backup, self.restic.err_backup = 0, ""
+        rc.respaldar_cuenta(ANA, rc.leer_config())
+        falla = {"parcial": parcial, "completo": completo}[no_se_etiqueta]
+        self.restic.respuestas["tag"] = lambda a: R(1, "Fatal: lock") if a[3] == falla else None
+        self.confirmar()
+        del self.restic.respuestas["tag"]
+        self.confirmar()
+        etiquetas = {s["id"]: s["tags"] for s in self.restic.snaps()}
+        self.assertEqual(etiquetas[parcial], ["incompleto:" + ANA])
+        self.assertEqual(rc._leer_registro(), {})
+        return etiquetas
+
+    def test_reintentos_sucesivos_queda_el_parcial(self):
+        self.reintentos_con_el_mismo_prefijo("parcial")
+
+    def test_reintentos_sucesivos_queda_el_completo(self):
+        self.reintentos_con_el_mismo_prefijo("completo")
+
+    def test_anotacion_con_un_id_que_ya_estaba_anotado_queda_incompleta(self):
+        rc._anotar_pendiente(self.repo(), "deadbeef", "incompleto:" + ANA)
+        rc._anotar_pendiente(self.repo(), "deadbeef", ANA)
+        self.assertEqual(rc._registro_pendientes(self.repo())[0], {"deadbeef": "incompleto:" + ANA})
+
+    def test_dos_anotaciones_distintas_para_el_mismo_respaldo_queda_incompleto(self):
+        sid = "deadbeef" + "1" * 56
+        self.pendiente(sid, ANA)
+        rc.escribir_json(rc.PENDIENTES_FILE, {self.repo(): {sid: "incompleto:" + ANA}, "deadbeef": ANA})
+        self.confirmar()
+        self.assertEqual(self.restic.snaps()[0]["tags"], ["incompleto:" + ANA])
+        self.assertEqual(rc._leer_registro(), {})
 
     def test_migracion_104_no_borra_la_anotacion_si_falla(self):
         self.pendiente("1a2b3c4d" + "0" * 56, ANA)

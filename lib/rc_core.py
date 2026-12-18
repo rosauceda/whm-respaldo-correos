@@ -868,9 +868,11 @@ def _guardar_registro(repo, propio, quitar_viejas=()):
 
 def _anotar_pendiente(repo, sid, etiqueta):
     """Se anota antes de intentar poner la etiqueta: si el cambio falla, el siguiente
-    respaldo sabe cual le tocaba."""
+    respaldo sabe cual le tocaba. Si ese ID ya estaba anotado (otro respaldo pendiente
+    con el mismo ID corto), ya no se puede saber que etiqueta es de cual: se anota como
+    incompleto, que nunca se usa como completo."""
     propio, _viejo = _registro_pendientes(repo)
-    propio[sid] = etiqueta
+    propio[sid] = etiqueta_incompleto(_cuenta_de(etiqueta)) if sid in propio else etiqueta
     _guardar_registro(repo, propio)
 
 
@@ -902,9 +904,11 @@ def _confirmar_pendientes(cfg):
     este repositorio (fallo el cambio de etiqueta o se corto el proceso).
 
     Una anotacion vale para un solo respaldo: el pendiente de la misma cuenta cuyo ID
-    empieza con ella. Si coincide con mas de uno, no se usa. Sin anotacion valida, el
-    respaldo queda incompleto: no hay forma de saber si termino bien. Una anotacion solo
-    se borra cuando su respaldo ya quedo etiquetado.
+    empieza con ella. Si coincide con mas de uno, se descarta para siempre: aunque despues
+    solo quede uno, no se sabe si era el suyo. Si dos anotaciones distintas apuntan al mismo
+    respaldo, tampoco se usan. Sin anotacion valida, el respaldo queda incompleto: no hay
+    forma de saber si termino bien. Una anotacion valida solo se borra cuando su respaldo
+    ya quedo etiquetado.
 
     Regresa (sin_confirmar, sin_limpiar): listas de errores para el correo."""
     repo = repositorio(cfg)
@@ -922,28 +926,37 @@ def _confirmar_pendientes(cfg):
         return [s for s, email in pendientes if s["id"].startswith(clave) and _cuenta_de(etiqueta) == email]
 
     propio, viejo = _registro_pendientes(repo)
-    asignada = {}  # id completo -> (registro, clave, etiqueta)
+    quitar_viejas = []
+
+    def quitar(anotaciones):
+        for origen, clave in anotaciones:
+            if origen == "propio":
+                propio.pop(clave, None)
+            else:
+                quitar_viejas.append(clave)
+
+    etiquetas, anotaciones, descartadas = {}, {}, []  # por id completo: etiquetas y de donde salen
     for origen, reg in (("propio", propio), ("viejo", viejo)):
         for clave, etiqueta in reg.items():
             c = candidatos(clave, etiqueta)
-            if len(c) == 1 and c[0]["id"] not in asignada:
-                asignada[c[0]["id"]] = (origen, clave, etiqueta)
-    # Lo anotado para este repositorio que ya no corresponde a ningun pendiente se
-    # etiqueto en un intento anterior.
-    for clave in [k for k, v in propio.items() if not candidatos(k, v)]:
-        propio.pop(clave)
+            if len(c) == 1:
+                etiquetas.setdefault(c[0]["id"], set()).add(etiqueta)
+                anotaciones.setdefault(c[0]["id"], []).append((origen, clave))
+            elif len(c) > 1 or origen == "propio":
+                # Ambigua, o (de este repositorio) ya se etiqueto en un intento anterior.
+                # Las de la 1.0.4 sin pendiente se conservan: pueden ser de otro repositorio.
+                descartadas.append((origen, clave))
+    quitar(descartadas)
 
-    sin_confirmar, sin_limpiar, quitar_viejas = [], [], []
+    sin_confirmar, sin_limpiar = [], []
     for s, email in pendientes:
-        origen, clave, etiqueta = asignada.get(s["id"], (None, None, etiqueta_incompleto(email)))
+        propias = etiquetas.get(s["id"], set())
+        etiqueta = next(iter(propias)) if len(propias) == 1 else etiqueta_incompleto(email)
         error = _etiquetar(s["id"], etiqueta, cfg)
         if error:
             sin_confirmar.append("{} ({}): {}".format(email, s.get("short_id", s["id"][:8]), error))
             continue
-        if origen == "propio":
-            propio.pop(clave, None)
-        elif origen == "viejo":
-            quitar_viejas.append(clave)
+        quitar(anotaciones.get(s["id"], []))
         log("Respaldo {} de {} confirmado como {}".format(s.get("short_id", s["id"][:8]), email, etiqueta))
         if etiqueta == etiqueta_incompleto(email):
             error = _limpiar_incompletos(email, cfg)
