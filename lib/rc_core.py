@@ -819,35 +819,65 @@ def etiqueta_incompleto(email):
 _SNAP_GUARDADO_RE = re.compile(r"^snapshot ([0-9a-f]{8,64}) saved", re.M)
 
 
+def _cuenta_de(etiqueta):
+    """La cuenta a la que pertenece una etiqueta (cuenta, incompleto:cuenta o pendiente:cuenta)."""
+    return etiqueta.split(":", 1)[1] if etiqueta.startswith(("incompleto:", "pendiente:")) else etiqueta
+
+
 def _id_respaldo(r, email, cfg):
-    """El ID exacto del respaldo que se acaba de crear: restic lo escribe en
-    "snapshot XXXXXXXX saved", tambien con codigo 3. Si no aparece, el unico pendiente
-    de la cuenta (los anteriores se confirman al empezar cada respaldo). No usa fechas:
-    un reloj desfasado podria hacer que se marque otro respaldo."""
+    """ID completo (64 caracteres) del respaldo que se acaba de crear, comprobando que sea
+    un pendiente de esta cuenta. restic escribe el ID corto en "snapshot XXXXXXXX saved"
+    (tambien con codigo 3) y aqui se le pide el completo: restic rechaza un prefijo que
+    coincida con mas de un respaldo. Si no aparece, el unico pendiente de la cuenta.
+    Nunca por fecha: un reloj desfasado podria hacer que se marque otro respaldo."""
     m = _SNAP_GUARDADO_RE.search(r.stdout or "")
-    if m:
-        return m.group(1)
-    rs = restic(["snapshots", "--json", "--tag", etiqueta_pendiente(email)], cfg, timeout=600, esperar=True)
+    args = ["snapshots", "--json"] + ([m.group(1)] if m else ["--tag", etiqueta_pendiente(email)])
+    rs = restic(args, cfg, timeout=600, esperar=True)
     lista = json.loads(rs.stdout or "[]") if rs.returncode == 0 else []
-    return lista[0]["id"] if len(lista) == 1 else ""
+    lista = [x for x in lista or [] if etiqueta_pendiente(email) in (x.get("tags") or [])]
+    sid = lista[0].get("id", "") if len(lista) == 1 else ""
+    return sid if re.match(r"^[0-9a-f]{64}$", sid) else ""
 
 
-def _registro_pendientes():
-    return leer_json(PENDIENTES_FILE, {}) or {}
+# Registro en el servidor de que etiqueta le toca a cada respaldo pendiente, separado por
+# repositorio: {repositorio: {id completo: etiqueta}}. Asi, respaldar en otro bucket no
+# borra lo anotado para el anterior. (La version 1.0.4 lo guardaba sin separar, con IDs
+# cortos: esas entradas se siguen leyendo y nunca se borran por no aparecer.)
+def _leer_registro():
+    datos = leer_json(PENDIENTES_FILE, {}) or {}
+    return datos if isinstance(datos, dict) else {}
 
 
-def _anotar_pendiente(sid, etiqueta):
-    """Guarda en el servidor que etiqueta le toca a un respaldo, antes de intentar
-    ponersela: si el cambio de etiqueta falla, el siguiente respaldo sabe cual era."""
-    reg = _registro_pendientes()
-    reg[sid] = etiqueta
-    escribir_json(PENDIENTES_FILE, reg)
+def _registro_pendientes(repo):
+    datos = _leer_registro()
+    propio = datos.get(repo) if isinstance(datos.get(repo), dict) else {}
+    viejo = {k: v for k, v in datos.items() if isinstance(v, str)}
+    return propio, viejo
 
 
-def _quitar_pendiente(sid):
-    reg = _registro_pendientes()
-    if reg.pop(sid, None) is not None:
-        escribir_json(PENDIENTES_FILE, reg)
+def _guardar_registro(repo, propio, quitar_viejas=()):
+    datos = _leer_registro()
+    if propio:
+        datos[repo] = propio
+    else:
+        datos.pop(repo, None)
+    for k in quitar_viejas:
+        datos.pop(k, None)
+    escribir_json(PENDIENTES_FILE, datos)
+
+
+def _anotar_pendiente(repo, sid, etiqueta):
+    """Se anota antes de intentar poner la etiqueta: si el cambio falla, el siguiente
+    respaldo sabe cual le tocaba."""
+    propio, _viejo = _registro_pendientes(repo)
+    propio[sid] = etiqueta
+    _guardar_registro(repo, propio)
+
+
+def _quitar_pendiente(repo, sid):
+    propio, _viejo = _registro_pendientes(repo)
+    if propio.pop(sid, None) is not None:
+        _guardar_registro(repo, propio)
 
 
 def _etiquetar(sid, etiqueta, cfg):
@@ -868,41 +898,52 @@ def _limpiar_incompletos(email, cfg):
 
 
 def _confirmar_pendientes(cfg):
-    """Al empezar cada respaldo: termina de etiquetar los que quedaron como pendientes
-    (fallo el cambio de etiqueta o se corto el proceso). Si el servidor anoto cual les
-    tocaba, esa; si no, incompleto, porque no hay forma de saber si terminaron bien.
-    Regresa los errores."""
+    """Al empezar cada respaldo: termina de etiquetar los que quedaron como pendientes en
+    este repositorio (fallo el cambio de etiqueta o se corto el proceso). Si el servidor
+    anoto cual les tocaba, y es de la misma cuenta, esa; si no, incompleto, porque no hay
+    forma de saber si terminaron bien.
+
+    Regresa (sin_confirmar, sin_limpiar): listas de errores para el correo."""
+    repo = repositorio(cfg)
     r = restic(["snapshots", "--json"], cfg, timeout=900, esperar=True)
     if r.returncode != 0:
-        return ["No se pudieron revisar los respaldos sin confirmar: " + _error_restic(r)]
-    reg = _registro_pendientes()
-    vistos, errores = set(), []
+        return ["No se pudieron revisar los respaldos sin confirmar: " + _error_restic(r)], []
+    propio, viejo = _registro_pendientes(repo)
+    vistos, viejas_usadas, sin_confirmar, sin_limpiar = set(), [], [], []
     for s in json.loads(r.stdout or "[]") or []:
+        sid = s.get("id", "")
         pend = [t for t in (s.get("tags") or []) if t.startswith("pendiente:")]
-        email = pend[0][len("pendiente:"):] if pend else ""
+        email = _cuenta_de(pend[0]) if pend else ""
         if not email_valido(email):
             continue
-        clave = next((k for k in reg if s.get("id", "").startswith(k)), None)
-        if clave:
-            vistos.add(clave)
-        etiqueta = reg.get(clave) or etiqueta_incompleto(email)
-        error = _etiquetar(s["id"], etiqueta, cfg)
+        etiqueta = propio.get(sid)
+        if etiqueta:
+            vistos.add(sid)
+        else:
+            # Entrada de la 1.0.4 (ID corto): solo si el prefijo es de este respaldo y de esta cuenta.
+            clave = next((k for k, v in viejo.items() if sid.startswith(k) and _cuenta_de(v) == email), None)
+            if clave:
+                etiqueta = viejo[clave]
+                viejas_usadas.append(clave)
+        if not etiqueta or _cuenta_de(etiqueta) != email:
+            etiqueta = etiqueta_incompleto(email)
+        error = _etiquetar(sid, etiqueta, cfg)
         if error:
-            errores.append("{} ({}): {}".format(email, s.get("short_id", s["id"][:8]), error))
+            sin_confirmar.append("{} ({}): {}".format(email, s.get("short_id", sid[:8]), error))
             continue
-        if clave:
-            _quitar_pendiente(clave)
-        log("Respaldo {} de {} confirmado como {}".format(s.get("short_id", ""), email, etiqueta))
+        propio.pop(sid, None)
+        log("Respaldo {} de {} confirmado como {}".format(s.get("short_id", sid[:8]), email, etiqueta))
         if etiqueta == etiqueta_incompleto(email):
-            _limpiar_incompletos(email, cfg)
-    # Lo anotado que ya no esta como pendiente se etiqueto en un intento anterior.
-    sobrantes = [k for k in reg if k not in vistos]
-    if sobrantes:
-        reg = _registro_pendientes()
-        for k in sobrantes:
-            reg.pop(k, None)
-        escribir_json(PENDIENTES_FILE, reg)
-    return errores
+            error = _limpiar_incompletos(email, cfg)
+            if error:
+                sin_limpiar.append("{} (parciales viejos): {}".format(email, error))
+                log("ERROR no se pudieron borrar los parciales viejos de {}: {}".format(email, error))
+    # Lo anotado para este repositorio que ya no esta pendiente se etiqueto en un intento
+    # anterior. Lo de otros repositorios no se toca.
+    for k in [k for k in propio if k not in vistos]:
+        propio.pop(k)
+    _guardar_registro(repo, propio, viejas_usadas)
+    return sin_confirmar, sin_limpiar
 
 
 def respaldar_cuenta(email, cfg):
@@ -935,10 +976,10 @@ def respaldar_cuenta(email, cfg):
             raise ErrorRC("No se pudo identificar el respaldo recién creado. Quedó sin confirmar: no se "
                           "usará como completo y se revisará al empezar el próximo respaldo.")
         destino = etiqueta_incompleto(email) if no_leidos else email
-        _anotar_pendiente(sid, destino)
+        _anotar_pendiente(repo, sid, destino)
         error_tag = _etiquetar(sid, destino, cfg)
         if not error_tag:
-            _quitar_pendiente(sid)
+            _quitar_pendiente(repo, sid)
 
         if no_leidos:
             # No se marca OK ni se aplica la retencion: un parcial no debe desplazar a los completos.
@@ -1042,7 +1083,7 @@ def ejecutar_respaldo(cuentas=None, programado=False):
     todas = not cuentas
     with Candado():
         restic(["unlock", "--quiet"], cfg, timeout=120)
-        errores_conf = _confirmar_pendientes(cfg)
+        errores_conf, errores_limpieza = _confirmar_pendientes(cfg)
         for e in errores_conf:
             log("ERROR no se pudo confirmar un respaldo anterior: " + e)
         sin_buzones = []
@@ -1084,7 +1125,8 @@ def ejecutar_respaldo(cuentas=None, programado=False):
             mantenimiento = "prune y check"
 
         con_error = [r for r in resultados if r["resultado"] == "ERROR"]
-        sin_retencion = [r for r in resultados if r.get("retencion_error")]
+        sin_retencion = ["{}: {}".format(r["email"], r["retencion_error"]) for r in resultados
+                         if r.get("retencion_error")] + errores_limpieza
         sin_confirmar = ["{}: {}".format(r["email"], r["sin_confirmar"]) for r in resultados if r.get("sin_confirmar")]
         sin_confirmar += errores_conf
         if con_error or errores_mant or sin_retencion or sin_buzones or sin_confirmar:
@@ -1103,10 +1145,10 @@ def ejecutar_respaldo(cuentas=None, programado=False):
                 partes.append("Falló el mantenimiento semanal del repositorio. Si falló 'check', el "
                               "repositorio puede estar dañado:\n\n" + "\n".join(errores_mant))
             if sin_retencion:
-                asunto.append("no se aplicó la retención en {} cuenta(s)".format(len(sin_retencion)))
+                asunto.append("no se aplicó la retención en {} caso(s)".format(len(sin_retencion)))
                 partes.append("Se respaldaron, pero no se pudieron borrar los respaldos vencidos "
                               "(el repositorio va a seguir creciendo):\n\n" + "\n".join(
-                                  "- {}: {}".format(r["email"], r["retencion_error"]) for r in sin_retencion))
+                                  "- " + x for x in sin_retencion))
             if sin_confirmar:
                 asunto.append("{} respaldo(s) sin confirmar".format(len(sin_confirmar)))
                 partes.append("Estos respaldos se guardaron, pero no se pudo cambiar su etiqueta para "
