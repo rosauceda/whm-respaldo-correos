@@ -211,6 +211,8 @@
           <label class="campo">Access Key<input type="text" name="AWS_ACCESS_KEY_ID" spellcheck="false"></label>
           <label class="campo">Secret Key<input type="password" name="AWS_SECRET_ACCESS_KEY" spellcheck="false"></label>
         </div>
+        <label class="check" id="campo-http" hidden style="margin-top:12px"><input type="checkbox" name="S3_PERMITIR_HTTP">
+          Permitir HTTP sin cifrar (solo si el S3 está en una red privada de confianza)</label>
         <div class="preview">Repositorio de restic: <code id="repo-preview">—</code></div>
         <div class="acciones">
           <button type="button" class="btn" id="b-probar">Guardar y probar conexión</button>
@@ -222,7 +224,8 @@
       <fieldset>
         <legend>Contraseña del repositorio</legend>
         <p class="ayuda">Los respaldos van cifrados con esta contraseña, que se generó al instalar el plugin.
-          <strong>Guárdala en tu gestor de contraseñas.</strong> Si pierdes el servidor y no la tienes, los respaldos no se pueden recuperar.</p>
+          <strong>Guárdala en tu gestor de contraseñas.</strong> Si pierdes el servidor y no la tienes, los respaldos no se pueden recuperar.
+          Al mostrarla se vuelve a ocultar sola después de un minuto o si cambias de pestaña.</p>
         <div class="pass">
           <input type="text" id="pass" readonly placeholder="••••••••••••••••" aria-label="Contraseña del repositorio">
           <button type="button" class="btn" id="b-pass">Mostrar</button>
@@ -393,7 +396,15 @@ function confirmar(titulo, texto, boton) {
 
 /* ---------- Pestañas ---------- */
 const cargadores = {};
+// La contraseña no se queda a la vista: se oculta sola al minuto, al cambiar de pestaña
+// del plugin o del navegador, o al salir de la página.
+let temporizadorPass = null;
+function ocultarPassword() {
+  clearTimeout(temporizadorPass); temporizadorPass = null;
+  $("#pass").value = ""; $("#b-pass").textContent = "Mostrar"; $("#b-copiar").hidden = true;
+}
 function irA(tab) {
+  if (tab !== "config") ocultarPassword();
   for (const b of $$("nav.tabs button")) b.setAttribute("aria-selected", String(b.dataset.tab === tab));
   for (const s of $$("main, section")) if (s.id && s.id.startsWith("t-")) s.hidden = s.id !== "t-" + tab;
   if (cargadores[tab]) cargadores[tab]();
@@ -580,6 +591,7 @@ function proveedor() { const r = form.querySelector('input[name="S3_PROVEEDOR"]:
 function vistaRepo() {
   const aws = proveedor() === "aws";
   $("#campo-region").hidden = !aws; $("#campo-endpoint").hidden = aws;
+  $("#campo-http").hidden = aws || !/^http:\/\//i.test(campo("S3_ENDPOINT").value.trim()) && !campo("S3_PERMITIR_HTTP").checked;
   const bucket = campo("S3_BUCKET").value.trim(), pref = campo("S3_PREFIJO").value.trim().replace(/^\/+|\/+$/g, "");
   if (!bucket) { $("#repo-preview").textContent = CFG && CFG.repositorio && !CFG.config.S3_BUCKET ? CFG.repositorio : "—"; return; }
   const suf = bucket + (pref ? "/" + pref : "");
@@ -588,6 +600,7 @@ function vistaRepo() {
                                        : "s3:" + campo("S3_ENDPOINT").value.trim().replace(/\/+$/, "") + "/" + suf;
 }
 ["S3_BUCKET", "S3_PREFIJO", "S3_REGION", "S3_ENDPOINT"].forEach(n => campo(n).addEventListener("input", vistaRepo));
+campo("S3_PERMITIR_HTTP").addEventListener("change", vistaRepo);
 $$('input[name="S3_PROVEEDOR"]').forEach(r => r.addEventListener("change", vistaRepo));
 
 async function cargarConfig() {
@@ -599,6 +612,7 @@ async function cargarConfig() {
     campo(k).value = c[k] || "";
   form.querySelector('input[name="S3_PROVEEDOR"][value="' + (c.S3_PROVEEDOR === "otro" ? "otro" : "aws") + '"]').checked = true;
   campo("PROGRAMADO").checked = c.PROGRAMADO === "1";
+  campo("S3_PERMITIR_HTTP").checked = c.S3_PERMITIR_HTTP === "1";
   campo("AWS_SECRET_ACCESS_KEY").value = "";
   campo("AWS_SECRET_ACCESS_KEY").placeholder = c.TIENE_SECRET ? "•••••••• (vacía = sin cambios)" : "";
   vistaRepo();
@@ -668,6 +682,7 @@ function datosForm() {
     d[k] = campo(k).value.trim();
   d.S3_PROVEEDOR = proveedor();
   d.PROGRAMADO = campo("PROGRAMADO").checked ? "1" : "0";
+  d.S3_PERMITIR_HTTP = campo("S3_PERMITIR_HTTP").checked ? "1" : "0";
   d.CUENTAS = seleccionCuentas();
   return d;
 }
@@ -717,11 +732,16 @@ $("#b-init").addEventListener("click", async () => {
   b.disabled = false;
 });
 $("#b-pass").addEventListener("click", async () => {
-  const inp = $("#pass");
-  if (inp.value) { inp.value = ""; $("#b-pass").textContent = "Mostrar"; $("#b-copiar").hidden = true; return; }
-  try { inp.value = (await api("mostrar_password", { body: {} })).password; $("#b-pass").textContent = "Ocultar"; $("#b-copiar").hidden = false; }
-  catch (e) { toast(e.message, "err"); }
+  if ($("#pass").value) { ocultarPassword(); return; }
+  try {
+    const clave = (await api("mostrar_password", { body: {} })).password;
+    if ($("#t-config").hidden || document.hidden) return;  // ya se fue de la pantalla
+    $("#pass").value = clave; $("#b-pass").textContent = "Ocultar"; $("#b-copiar").hidden = false;
+    temporizadorPass = setTimeout(ocultarPassword, 60000);
+  } catch (e) { toast(e.message, "err"); }
 });
+document.addEventListener("visibilitychange", () => { if (document.hidden) ocultarPassword(); });
+window.addEventListener("pagehide", ocultarPassword);
 $("#b-copiar").addEventListener("click", async () => {
   const inp = $("#pass");
   try { await navigator.clipboard.writeText(inp.value); toast("Contraseña copiada", "ok"); }

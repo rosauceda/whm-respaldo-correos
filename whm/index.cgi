@@ -58,7 +58,7 @@ def error(mensaje, estado="400 Bad Request"):
 # --- Acciones de lectura (GET) -------------------------------------------
 def a_estado(_q, _d):
     cfg = rc.leer_config()
-    errores = []
+    errores = [rc.HTTP_SIN_PERMISO] if rc.http_sin_permiso(cfg) else []
     try:
         buzones = rc.listar_buzones()
         seleccion = rc.resolver_cuentas(buzones=buzones)

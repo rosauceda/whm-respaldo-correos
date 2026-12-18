@@ -76,6 +76,7 @@ respaldo-correo --help
 
 - **Activa el versionado del bucket** y una regla que conserve unos 30 días las versiones borradas. restic necesita permiso de borrar para limpiar respaldos vencidos; con el versionado, aunque alguien entre al servidor y borre el repositorio, se puede recuperar desde el S3.
 - Usa un **bucket exclusivo** para esto y una llave que solo tenga acceso a ese bucket.
+- Con MinIO u otro S3, usa un endpoint **https://**. El plugin rechaza `http://` salvo que marques «Permitir HTTP sin cifrar», pensado solo para un S3 en una red privada de confianza.
 - Si el S3 está en la misma infraestructura que el servidor, no es un respaldo externo. Para el correo conviene otra ubicación.
 
 ## Desinstalar
@@ -93,7 +94,7 @@ Desinstalar nunca borra los respaldos que están en el S3.
 python3 -m unittest discover -s tests -v
 ```
 
-No necesitan root, restic, cPanel ni S3: restic se simula con un repositorio en memoria y las rutas del sistema se cambian por una carpeta temporal. Cubren el manejo de enlaces simbólicos, la clasificación de respaldos incompletos, la confirmación de los pendientes (incluida la migración desde la 1.0.4), las alertas por correo, la restauración y la configuración.
+No necesitan root, restic, cPanel ni S3: restic se simula con un repositorio en memoria y las rutas del sistema se cambian por una carpeta temporal. Cubren el manejo de enlaces simbólicos, la revisión de que todo lo respaldado y lo restaurado sea del dueño del buzón, la clasificación de respaldos incompletos, la confirmación de los pendientes (incluida la migración desde la 1.0.4), las alertas por correo, la restauración y la configuración (incluido el uso de HTTP).
 
 ## Licencia
 

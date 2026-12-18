@@ -53,11 +53,15 @@ class ResticFalso:
     `respuestas[comando]` reemplaza la respuesta de un comando: un resultado, o una
     funcion que recibe los argumentos y regresa un resultado (o None para seguir normal).
     `codigo_backup` y `err_backup` definen como termina `backup`; con 0 y 3 el respaldo
-    se guarda, como en restic. `ids` fija los IDs de los siguientes respaldos."""
+    se guarda, como en restic. `ids` fija los IDs de los siguientes respaldos.
+    `ls` lista la carpeta respaldada y las de arriba como del usuario que corre las
+    pruebas, mas lo que haya en `ajenos[id]`; con `backup_ajeno` cada respaldo nuevo
+    trae un archivo de otro usuario."""
 
     def __init__(self):
         self.repos, self.llamadas, self.respuestas = {}, [], {}
         self.codigo_backup, self.err_backup, self.contador, self.ids = 0, "", 0, []
+        self.ajenos, self.backup_ajeno = {}, False
 
     def snaps(self, bucket=BUCKET):
         return self.repos.setdefault(bucket, [])
@@ -83,6 +87,8 @@ class ResticFalso:
         sid = self.ids.pop(0) if self.ids else "{:08x}{:056x}".format(0xC0FFEE00 + self.contador, self.contador)
         snaps.append({"id": sid, "short_id": sid[:8], "time": rc.ahora().isoformat(),
                       "tags": [args[args.index("--tag") + 1]], "paths": [args[1]]})
+        if self.backup_ajeno:
+            self.ajenos[sid] = [(args[1] + "/cur/robado", "file", os.getuid() + 1)]
         return R(self.codigo_backup, self.err_backup, "Files: 1 new\nsnapshot {} saved\n".format(sid[:8]))
 
     def _snapshots(self, args, snaps):
@@ -98,6 +104,29 @@ class ResticFalso:
         lista = [s for s in snaps if (not etiquetas or set(etiquetas) & set(s["tags"]))
                  and (not ids or any(s["id"].startswith(x) for x in ids))]
         return R(0, out=json.dumps(lista))
+
+    def _ls(self, args, snaps):
+        coinciden = [s for s in snaps if s["id"].startswith(args[-1])]
+        if len(coinciden) != 1:
+            return R(1, "Fatal: no matching ID found")
+        s = coinciden[0]
+        lineas = [{"struct_type": "snapshot", "id": s["id"], "paths": s.get("paths", [])}]
+        uid = os.getuid()
+        for ruta in s.get("paths", []):
+            arriba = [str(a) for a in reversed(Path(ruta).parents) if str(a) != "/"]
+            nodos = [(a, "dir", uid) for a in arriba] + [
+                (ruta, "dir", uid), (ruta + "/cur", "dir", uid), (ruta + "/cur/1", "file", uid)]
+            lineas += [{"path": r, "type": t, "uid": u, "struct_type": "node"}
+                       for r, t, u in nodos + self.ajenos.get(s["id"], [])]
+        return R(0, out="".join(json.dumps(x) + "\n" for x in lineas))
+
+    def _forget(self, args, snaps):
+        if len(args) == 2 and not args[1].startswith("-"):  # forget ID
+            coinciden = [s for s in snaps if s["id"].startswith(args[1])]
+            if len(coinciden) != 1:
+                return R(1, "Fatal: no matching ID found")
+            snaps.remove(coinciden[0])
+        return R(0)
 
     def _tag(self, args, snaps):
         coinciden = [s for s in snaps if s["id"].startswith(args[3])]
@@ -138,7 +167,8 @@ class Base(unittest.TestCase):
         return rc.LOG_FILE.read_text(encoding="utf-8") if rc.LOG_FILE.exists() else ""
 
     def pendiente(self, sid, email, bucket=BUCKET):
-        self.restic.snaps(bucket).append({"id": sid, "short_id": sid[:8], "tags": ["pendiente:" + email]})
+        self.restic.snaps(bucket).append({"id": sid, "short_id": sid[:8], "tags": ["pendiente:" + email],
+                                          "paths": [str(self.buzon)]})
 
     def repo(self):
         return rc.repositorio(rc.leer_config())
@@ -232,11 +262,12 @@ class TestRespaldo(Base):
         r = self.restic._backup(args, self.restic.snaps())
         return R(r.returncode, r.stderr, "Files: 1 new\n")
 
-    def test_normal_nace_pendiente_y_se_confirma_sin_consultas_extra(self):
+    def test_normal_nace_pendiente_se_revisa_y_se_confirma(self):
         e = self.respaldar()
         self.assertEqual(e["resultado"], "OK")
         self.assertEqual(e["repositorio"], self.repo())
-        self.assertEqual([a[0] for a in self.restic.comandos()], ["backup", "tag", "forget"])
+        self.assertEqual([a[0] for a in self.restic.comandos()], ["backup", "ls", "tag", "forget"])
+        self.assertEqual(self.restic.comandos("ls")[0], ["ls", "--json", "c0ffee01"])
         backup = self.restic.comandos("backup")[0]
         self.assertEqual(backup[-2:], ["--tag", "pendiente:" + ANA])
         self.assertNotIn("--quiet", backup)
@@ -433,7 +464,7 @@ class TestConfirmarPendientes(Base):
         self.pendiente("1a2b3c4d" + "0" * 56, ANA)
         rc.escribir_json(rc.PENDIENTES_FILE, {"1a2b3c4d": ANA})
         self.restic.respuestas["tag"] = R(1, "Fatal: lock")
-        sin_confirmar, _ = self.confirmar()
+        sin_confirmar, _, _ = self.confirmar()
         self.assertTrue(sin_confirmar)
         self.assertEqual(rc._leer_registro(), {"1a2b3c4d": ANA})
         del self.restic.respuestas["tag"]
@@ -452,22 +483,176 @@ class TestConfirmarPendientes(Base):
         self.restic.respuestas["tag"] = R(1, "Fatal: connection reset")
         rc.respaldar_cuenta(ANA, rc.leer_config())
         del self.restic.respuestas["tag"]
-        self.assertEqual(self.confirmar(), ([], []))
+        self.assertEqual(self.confirmar(), ([], [], []))
         self.assertEqual(self.restic.snaps()[0]["tags"], [ANA])
         self.assertEqual(rc._leer_registro(), {})
 
     def test_si_no_puede_listar_los_respaldos_lo_reporta(self):
         self.restic.respuestas["snapshots"] = R(1, "Fatal: lock")
-        sin_confirmar, _ = self.confirmar()
+        sin_confirmar, _, _ = self.confirmar()
         self.assertIn("No se pudieron revisar", sin_confirmar[0])
 
     def test_falla_al_limpiar_parciales_se_reporta(self):
         self.pendiente("9" * 64, "carla@ejemplo.com")
         self.restic.respuestas["forget"] = R(1, "Fatal: lock")
-        sin_confirmar, sin_limpiar = self.confirmar()
+        sin_confirmar, sin_limpiar, _ = self.confirmar()
         self.assertEqual(sin_confirmar, [])
         self.assertIn("carla@ejemplo.com", sin_limpiar[0])
         self.assertIn("parciales viejos de carla@ejemplo.com", self.log())
+
+
+# =============================================================================
+class TestRevisionContenido(Base):
+    """restic lee el buzón como root y por nombre, despues de verificar_carpeta_buzon():
+    si mientras tanto el usuario cambia una carpeta por un enlace simbolico, el respaldo
+    trae archivos de root o de otra cuenta. Se detecta revisando de quien es lo guardado."""
+
+    B = "/home/u/mail/ejemplo.com/ana"
+
+    def respaldar(self):
+        return rc.respaldar_cuenta(ANA, rc.leer_config())
+
+    def nodos(self, *cambios, uid=1000):
+        base = {"/home": ("dir", 0), "/home/u": ("dir", uid), "/home/u/mail": ("dir", uid),
+                "/home/u/mail/ejemplo.com": ("dir", uid), self.B: ("dir", uid),
+                self.B + "/cur": ("dir", uid), self.B + "/cur/1": ("file", uid)}
+        for ruta, tipo, dueno in cambios:
+            base[ruta] = (tipo, dueno)
+        return [(r, t, u) for r, (t, u) in base.items()]
+
+    def test_revisar_nodos(self):
+        self.assertEqual(rc._revisar_nodos(self.nodos(), self.B), "")
+        self.assertEqual(rc._revisar_nodos(self.nodos((self.B + "/cur/enlace", "symlink", 1000)), self.B), "")
+        self.assertIn("no son del dueño", rc._revisar_nodos(self.nodos((self.B + "/cur/x", "file", 0)), self.B))
+        self.assertIn("enlace simbólico", rc._revisar_nodos(
+            self.nodos(("/home/u/mail/ejemplo.com", "symlink", 1000)), self.B))
+        with self.assertRaisesRegex(rc.ErrorRC, "no se puede revisar"):
+            rc._revisar_nodos([n for n in self.nodos() if n[0] != "/home/u"], self.B)
+        with self.assertRaisesRegex(rc.ErrorRC, "no es la de un buzón"):
+            rc._revisar_nodos(self.nodos(), "/p")
+
+    def test_respaldo_con_archivos_ajenos_se_descarta(self):
+        self.restic.backup_ajeno = True
+        e = self.respaldar()
+        self.assertEqual(e["resultado"], "ERROR")
+        self.assertIn("Se descartó el respaldo c0ffee01", e["mensaje"])
+        self.assertIn("robado", e["mensaje"])
+        self.assertEqual(self.restic.snaps(), [])
+        self.assertEqual(self.restic.comandos("tag"), [])
+        self.assertEqual(rc._leer_registro(), {})
+        self.assertIn("ALERTA el respaldo c0ffee01", self.log())
+
+    def test_si_no_puede_borrarlo_queda_pendiente_y_se_descarta_despues(self):
+        self.restic.backup_ajeno = True
+        self.restic.respuestas["forget"] = R(1, "Fatal: unable to create lock")
+        e = self.respaldar()
+        self.assertEqual(e["resultado"], "ERROR")
+        self.assertIn("No se pudo borrar", e["mensaje"])
+        self.assertEqual(self.restic.snaps()[0]["tags"], ["pendiente:" + ANA])
+        self.assertEqual(rc._registro_pendientes(self.repo())[0], {"c0ffee01": ANA})
+        del self.restic.respuestas["forget"]
+        sin_confirmar, _, descartados = rc._confirmar_pendientes(rc.leer_config())
+        self.assertEqual(sin_confirmar, [])
+        self.assertIn(ANA + ": Se descartó", descartados[0])
+        self.assertEqual(self.restic.snaps(), [])
+        self.assertEqual(self.restic.comandos("tag"), [])
+        self.assertEqual(rc._leer_registro(), {})
+
+    def test_si_no_puede_revisarlo_no_lo_confirma(self):
+        self.restic.respuestas["ls"] = R(1, "Fatal: unable to create lock")
+        e = self.respaldar()
+        self.assertEqual(e["resultado"], "ALERTA")
+        self.assertIn("No se pudo revisar", e["sin_confirmar"])
+        self.assertEqual(self.restic.comandos("tag"), [])
+        self.assertEqual(self.restic.snaps()[0]["tags"], ["pendiente:" + ANA])
+        sin_confirmar, _, _ = rc._confirmar_pendientes(rc.leer_config())
+        self.assertIn("No se pudo revisar", sin_confirmar[0])
+        del self.restic.respuestas["ls"]
+        self.assertEqual(rc._confirmar_pendientes(rc.leer_config()), ([], [], []))
+        self.assertEqual(self.restic.snaps()[0]["tags"], [ANA])
+
+    def test_sin_dueno_en_la_salida_de_restic_no_lo_confirma(self):
+        nodo = {"path": str(self.buzon), "type": "dir", "struct_type": "node"}
+        self.restic.respuestas["ls"] = R(0, out=json.dumps(nodo) + "\n")
+        e = self.respaldar()
+        self.assertEqual(e["resultado"], "ALERTA")
+        self.assertIn("no dijo de quién es", e["sin_confirmar"])
+        self.assertEqual(self.restic.snaps()[0]["tags"], ["pendiente:" + ANA])
+
+    def test_pendiente_con_archivos_ajenos_se_descarta_al_confirmar(self):
+        sid = "ab" * 32
+        self.pendiente(sid, ANA)
+        self.restic.ajenos[sid] = [(str(self.buzon) + "/cur/shadow", "file", os.getuid() + 1)]
+        rc.escribir_json(rc.PENDIENTES_FILE, {self.repo(): {sid[:8]: ANA}})
+        _, _, descartados = rc._confirmar_pendientes(rc.leer_config())
+        self.assertEqual(len(descartados), 1)
+        self.assertEqual(self.restic.snaps(), [])
+        self.assertEqual(rc._leer_registro(), {})
+
+
+# =============================================================================
+class TestRevisionRestaurado(Base):
+    """Lo restaurado se revisa antes de pasarselo al usuario: cubre tambien los respaldos
+    hechos antes de la 1.0.10, que no se revisaban."""
+
+    B = "/home/u/mail/ejemplo.com/ana"
+
+    def setUp(self):
+        super().setUp()
+        self.destino = self.tmp / "restaurado"
+        (self.destino / self.B.lstrip("/") / "cur").mkdir(parents=True)
+        (self.destino / self.B.lstrip("/") / "cur/1").write_text("correo")
+
+    def test_buzon_normal_pasa(self):
+        (self.destino / self.B.lstrip("/") / "cur/enlace").symlink_to("1")
+        self.assertEqual(rc._revisar_restaurado(self.destino, self.B), "")
+
+    def test_carpeta_cambiada_por_enlace_simbolico(self):
+        dominio = self.destino / "home/u/mail/ejemplo.com"
+        shutil.rmtree(str(dominio))
+        (self.tmp / "otro/ana").mkdir(parents=True)
+        dominio.symlink_to(self.tmp / "otro")
+        self.assertIn("enlace simbólico", rc._revisar_restaurado(self.destino, self.B))
+
+    def test_archivo_de_otro_dueno(self):
+        (self.destino / self.B.lstrip("/") / "cur/robado").write_text("x")
+        real = os.stat
+
+        def stat_falso(ruta, *a, **k):
+            st = real(ruta, *a, **k)
+            if ruta == "robado":
+                campos = list(st[:10])
+                campos[4] = st.st_uid + 1
+                return os.stat_result(campos)
+            return st
+        self.parchar("stat", stat_falso, rc.os)
+        self.assertIn("no son del dueño", rc._revisar_restaurado(self.destino, self.B))
+
+    def test_sin_home_no_se_puede_revisar(self):
+        with self.assertRaisesRegex(rc.ErrorRC, "no se puede revisar"):
+            rc._revisar_restaurado(self.destino, "/otra/u/mail/ejemplo.com/ana")
+
+    def test_restaurar_no_entrega_un_respaldo_con_enlaces(self):
+        sid = "e" * 64
+        self.restic.snaps().append({"id": sid, "short_id": sid[:8], "tags": [ANA], "paths": [self.B],
+                                    "time": "2026-12-17T02:00:00Z"})
+
+        def restaurar(args):
+            destino = Path(args[args.index("--target") + 1])
+            (destino / "home/u/mail").mkdir(parents=True)
+            (destino / "home/u/mail/ejemplo.com").symlink_to(self.tmp / "otro")
+            return R(0)
+        self.restic.respuestas["restore"] = restaurar
+        tmp = self.tmp / "tmp-restauracion"
+        tmp.mkdir()
+        self.parchar("_carpeta_temporal_restauracion", lambda home: tmp)
+        self.parchar("home_de", lambda u: self.tmp)
+        self.parchar("_chown_recursivo", lambda *a: self.fail("no debe pasarle nada al usuario"))
+        self.parchar("_dovecot", lambda *a, **k: self.fail("doveadm no debe leer nada"))
+        with self.assertRaisesRegex(rc.ErrorRC, "No se restauró"):
+            rc.restaurar(ANA, sid[:8])
+        self.assertIn("ALERTA no se restauró", self.log())
+        self.assertFalse(tmp.exists())
 
 
 # =============================================================================
@@ -513,6 +698,15 @@ class TestEjecutarRespaldo(Base):
         self.restic.respuestas["tag"] = R(1, "Fatal: lock")
         rc.ejecutar_respaldo(None)
         self.assertIn("sin confirmar", self.correos[0][0])
+
+    def test_correo_avisa_respaldos_descartados(self):
+        sid = "ab" * 32
+        self.pendiente(sid, "beto@ejemplo.com")
+        self.restic.ajenos[sid] = [(str(self.buzon) + "/cur/shadow", "file", os.getuid() + 1)]
+        rc.ejecutar_respaldo(None)
+        asunto, cuerpo = self.correos[0]
+        self.assertIn("archivos ajenos", asunto)
+        self.assertIn("beto@ejemplo.com", cuerpo)
 
     def test_check_semanal_lee_una_muestra_de_los_datos(self):
         self.domingo()
@@ -637,6 +831,31 @@ class TestConfiguracion(Base):
         datos = dict(self.cfg, CUENTAS=[])
         datos.update(cambios)
         return rc.actualizar_config(datos)
+
+    def test_endpoint_http_exige_permiso_explicito(self):
+        with self.assertRaisesRegex(rc.ErrorRC, "http://"):
+            self.guardar(S3_PROVEEDOR="otro", S3_ENDPOINT="http://minio.local:9000")
+        self.guardar(S3_PROVEEDOR="otro", S3_ENDPOINT="http://minio.local:9000", S3_PERMITIR_HTTP="1")
+        cfg = rc.leer_config()
+        self.assertEqual(cfg["S3_PERMITIR_HTTP"], "1")
+        self.assertEqual(self.repo(), "s3:http://minio.local:9000/" + BUCKET)
+        rc.verificar_configurado(cfg)
+
+    def test_endpoint_https_no_necesita_permiso(self):
+        self.guardar(S3_PROVEEDOR="otro", S3_ENDPOINT="https://minio.ejemplo.com")
+        self.assertEqual(rc.leer_config()["S3_PERMITIR_HTTP"], "0")
+        rc.verificar_configurado(rc.leer_config())
+
+    def test_amazon_nunca_guarda_el_permiso_de_http(self):
+        self.guardar(S3_PERMITIR_HTTP="1")
+        self.assertEqual(rc.leer_config()["S3_PERMITIR_HTTP"], "0")
+
+    def test_http_configurado_antes_no_respalda_sin_permiso(self):
+        rc.escribir_config(dict(self.cfg, S3_PROVEEDOR="otro", S3_ENDPOINT="http://minio.local:9000"))
+        with self.assertRaisesRegex(rc.ErrorRC, "Permitir HTTP sin cifrar"):
+            rc.verificar_configurado(rc.leer_config())
+        rc.escribir_config(dict(self.cfg, S3_BUCKET="", RESTIC_REPOSITORY="s3:http://10.0.0.5:9000/b"))
+        self.assertTrue(rc.http_sin_permiso(rc.leer_config()))
 
     def test_vaciar_el_bucket_desactiva_el_repositorio(self):
         self.guardar()

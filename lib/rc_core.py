@@ -67,14 +67,14 @@ HORA_RE = re.compile(r"^([01][0-9]|2[0-3]):([0-5][0-9])$")
 
 # --- Configuracion -----------------------------------------------------------
 CLAVES = [
-    "S3_PROVEEDOR", "S3_ENDPOINT", "S3_REGION", "S3_BUCKET", "S3_PREFIJO",
+    "S3_PROVEEDOR", "S3_ENDPOINT", "S3_PERMITIR_HTTP", "S3_REGION", "S3_BUCKET", "S3_PREFIJO",
     "AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "RESTIC_REPOSITORY",
     "ALERTA_EMAIL", "UMBRAL_CAIDA", "MIN_ALERTA_MB",
     "KEEP_DAILY", "KEEP_WEEKLY", "KEEP_MONTHLY",
     "PROGRAMADO", "HORA_RESPALDO",
 ]
 DEFAULTS = {
-    "S3_PROVEEDOR": "aws", "S3_ENDPOINT": "", "S3_REGION": "us-west-1",
+    "S3_PROVEEDOR": "aws", "S3_ENDPOINT": "", "S3_PERMITIR_HTTP": "0", "S3_REGION": "us-west-1",
     "S3_BUCKET": "", "S3_PREFIJO": "",
     "AWS_ACCESS_KEY_ID": "", "AWS_SECRET_ACCESS_KEY": "", "RESTIC_REPOSITORY": "",
     "ALERTA_EMAIL": "", "UMBRAL_CAIDA": "50", "MIN_ALERTA_MB": "10",
@@ -272,9 +272,21 @@ def configurado(cfg=None):
     return bool(repositorio(cfg)) and PASSWORD_FILE.exists()
 
 
+HTTP_SIN_PERMISO = ("El repositorio usa http:// (sin cifrar): cualquiera en la red puede ver y alterar el "
+                    "tráfico con el S3. Cambia el endpoint a https:// o, si el S3 está en una red privada "
+                    "de confianza, marca «Permitir HTTP sin cifrar» en la pestaña Configuración.")
+
+
+def http_sin_permiso(cfg):
+    """El repositorio va por HTTP sin cifrar y nadie lo autorizó a propósito."""
+    return repositorio(cfg).lower().startswith("s3:http://") and cfg.get("S3_PERMITIR_HTTP") != "1"
+
+
 def verificar_configurado(cfg):
     if not repositorio(cfg):
         raise ErrorRC("Falta configurar el almacenamiento S3 (pestaña Configuración).")
+    if http_sin_permiso(cfg):
+        raise ErrorRC(HTTP_SIN_PERMISO)
     if not PASSWORD_FILE.exists():
         raise ErrorRC("Falta la contraseña del repositorio ({}).".format(PASSWORD_FILE))
 
@@ -306,8 +318,12 @@ def actualizar_config(datos):
     if not REGION_RE.match(region):
         errores.append("Región no válida (ejemplo: us-west-1)")
     endpoint = str(datos.get("S3_ENDPOINT", "")).strip()
+    permitir_http = proveedor == "otro" and datos.get("S3_PERMITIR_HTTP") in (True, "1", 1, "true")
     if proveedor == "otro" and bucket and not ENDPOINT_RE.match(endpoint):
         errores.append("El endpoint debe ser una URL como https://minio.midominio.com")
+    elif proveedor == "otro" and bucket and endpoint.startswith("http://") and not permitir_http:
+        errores.append("El endpoint usa http:// (sin cifrar). Usa https:// o, si el S3 está en una red "
+                       "privada de confianza, marca «Permitir HTTP sin cifrar»")
     llave = str(datos.get("AWS_ACCESS_KEY_ID", "")).strip()
     if llave and not LLAVE_RE.match(llave):
         errores.append("Access Key no válida")
@@ -349,6 +365,7 @@ def actualizar_config(datos):
     cfg.update({
         "S3_PROVEEDOR": proveedor, "S3_BUCKET": bucket, "S3_PREFIJO": prefijo,
         "S3_REGION": region, "S3_ENDPOINT": endpoint if proveedor == "otro" else "",
+        "S3_PERMITIR_HTTP": "1" if permitir_http else "0",
         "AWS_ACCESS_KEY_ID": llave, "ALERTA_EMAIL": alerta, "HORA_RESPALDO": hora,
         "PROGRAMADO": "1" if datos.get("PROGRAMADO") in (True, "1", 1, "true") else "0",
     })
@@ -899,6 +916,117 @@ def _limpiar_incompletos(email, cfg):
     return "" if r.returncode == 0 else _error_restic(r)
 
 
+# Revision del contenido. verificar_carpeta_buzon() revisa el camino antes de respaldar,
+# pero restic lo lee despues, como root y por nombre: en ese intervalo (o mientras dura el
+# respaldo) el usuario de cPanel puede cambiar una carpeta de su home por un enlace
+# simbolico y hacer que entren al respaldo archivos de root o de otra cuenta. Desde afuera
+# de restic no se puede impedir, pero si detectar: todo lo guardado de mail/ para abajo
+# tiene que ser del dueño del home, que el usuario no puede cambiar (esta en una carpeta de
+# root). Se revisa lo que quedo guardado, que ya no cambia, antes de confirmar un respaldo,
+# y otra vez lo restaurado antes de entregarselo al usuario.
+def _partes_buzon(ruta):
+    """(home, mail, dominio, cuenta) de la carpeta de un buzón: home/mail/dominio/cuenta."""
+    ruta = str(ruta).rstrip("/")
+    partes = ruta.split("/")
+    if len(partes) < 5 or partes[0] != "" or partes[-3] != "mail" or "" in partes[1:]:
+        raise ErrorRC("La ruta del respaldo no es la de un buzón: {}".format(ruta or "(vacía)"))
+    return "/".join(partes[:-3]), "/".join(partes[:-2]), "/".join(partes[:-1]), ruta
+
+
+def _revisar_nodos(nodos, ruta):
+    """nodos: (ruta, tipo, uid) de lo que contiene el respaldo; ruta: la carpeta del buzón.
+
+    Regresa "" o el problema encontrado (el respaldo trae algo que no debe). Lanza ErrorRC
+    si no se puede revisar: en ese caso no se sabe si el respaldo es bueno o no."""
+    home, mail, dominio, cuenta = _partes_buzon(ruta)
+    camino = (mail, dominio, cuenta)
+    dueno, tipos = None, {}
+    for p, tipo, uid in nodos:
+        if p == home:
+            dueno = (tipo, uid)
+        elif p in camino:
+            tipos[p] = tipo
+    if dueno is None or dueno[0] != "dir":
+        raise ErrorRC("El respaldo no incluye la carpeta {}: no se puede revisar de quién es".format(home))
+    for c in camino:
+        if c not in tipos:
+            raise ErrorRC("El respaldo no incluye la carpeta {}: no se puede revisar".format(c))
+        if tipos[c] != "dir":
+            return "no trae {} como carpeta (¿se cambió por un enlace simbólico?)".format(c)
+    ajenos = [p for p, _tipo, uid in nodos if (p == mail or p.startswith(mail + "/")) and uid != dueno[1]]
+    if ajenos:
+        return ("trae {} archivo(s) que no son del dueño del buzón, por ejemplo {} (¿se cambió una "
+                "carpeta por un enlace simbólico mientras se respaldaba?)".format(len(ajenos), ajenos[0]))
+    return ""
+
+
+def _revisar_respaldo(sid, ruta, cfg):
+    """Revisa un respaldo guardado en el repositorio (ver _revisar_nodos)."""
+    r = restic(["ls", "--json", sid], cfg, timeout=3600, esperar=True)
+    if r.returncode != 0:
+        raise ErrorRC("No se pudo revisar el contenido del respaldo: " + _error_restic(r))
+    nodos = []
+    for linea in (r.stdout or "").splitlines():
+        try:
+            n = json.loads(linea)
+        except ValueError:
+            continue
+        if not isinstance(n, dict) or not isinstance(n.get("path"), str):
+            continue  # la primera linea describe el respaldo, no un archivo
+        if not isinstance(n.get("uid"), int):
+            raise ErrorRC("restic no dijo de quién es {}: no se puede revisar el respaldo".format(n["path"]))
+        nodos.append((n["path"], n.get("type"), n["uid"]))
+    return _revisar_nodos(nodos, ruta)
+
+
+def _tipo_nodo(st):
+    if stat.S_ISDIR(st.st_mode):
+        return "dir"
+    return "symlink" if stat.S_ISLNK(st.st_mode) else "file"
+
+
+def _revisar_restaurado(tmp, ruta):
+    """Revisa lo que restic restauró en tmp antes de pasárselo al usuario y de que doveadm
+    lo lea. Cubre también los respaldos hechos antes de la versión 1.0.10, que no se
+    revisaban. No sigue enlaces simbólicos. Regresa "" o el problema; lanza ErrorRC si
+    no se puede revisar."""
+    home, mail, _dominio, _cuenta = _partes_buzon(ruta)
+    tmp = Path(tmp)
+    actual, st = tmp, None
+    for parte in home.strip("/").split("/"):
+        actual = actual / parte
+        try:
+            st = os.lstat(str(actual))
+        except FileNotFoundError:
+            raise ErrorRC("El respaldo no incluye la carpeta {}: no se puede revisar de quién es".format(home))
+        if not stat.S_ISDIR(st.st_mode):
+            return "no trae /{} como carpeta (¿se cambió por un enlace simbólico?)".format(actual.relative_to(tmp))
+    nodos = [(home, "dir", st.st_uid)]
+    carpeta_mail = tmp / mail.lstrip("/")
+    try:
+        st = os.lstat(str(carpeta_mail))
+        nodos.append((mail, _tipo_nodo(st), st.st_uid))
+    except FileNotFoundError:
+        pass  # _revisar_nodos avisa que falta
+    for raiz, dirs, archivos, dfd in os.fwalk(str(carpeta_mail)):
+        base = "/" + os.path.relpath(raiz, str(tmp))
+        for nombre in dirs + archivos:
+            st = os.stat(nombre, dir_fd=dfd, follow_symlinks=False)
+            nodos.append((base + "/" + nombre, _tipo_nodo(st), st.st_uid))
+    return _revisar_nodos(nodos, ruta)
+
+
+def _descartar(sid, email, problema, cfg):
+    """Borra un respaldo que trae lo que no debe. Regresa (mensaje, si se borró)."""
+    log("ALERTA el respaldo {} de {} {}".format(sid[:8], email, problema))
+    r = restic(["forget", sid], cfg, esperar=True)
+    if r.returncode == 0:
+        log("Se descartó el respaldo {} de {}".format(sid[:8], email))
+        return "Se descartó el respaldo {}: {}".format(sid[:8], problema), True
+    return ("El respaldo {} {}. No se pudo borrar ({}): queda sin confirmar y se volverá a intentar "
+            "al empezar el próximo respaldo.".format(sid[:8], problema, _error_restic(r)), False)
+
+
 def _confirmar_pendientes(cfg):
     """Al empezar cada respaldo: termina de etiquetar los que quedaron como pendientes en
     este repositorio (fallo el cambio de etiqueta o se corto el proceso).
@@ -908,13 +1036,14 @@ def _confirmar_pendientes(cfg):
     solo quede uno, no se sabe si era el suyo. Si dos anotaciones distintas apuntan al mismo
     respaldo, tampoco se usan. Sin anotacion valida, el respaldo queda incompleto: no hay
     forma de saber si termino bien. Una anotacion valida solo se borra cuando su respaldo
-    ya quedo etiquetado.
+    ya quedo etiquetado. Antes de etiquetar se revisa su contenido; si trae algo que no
+    debe, se descarta.
 
-    Regresa (sin_confirmar, sin_limpiar): listas de errores para el correo."""
+    Regresa (sin_confirmar, sin_limpiar, descartados): listas de mensajes para el correo."""
     repo = repositorio(cfg)
     r = restic(["snapshots", "--json"], cfg, timeout=900, esperar=True)
     if r.returncode != 0:
-        return ["No se pudieron revisar los respaldos sin confirmar: " + _error_restic(r)], []
+        return ["No se pudieron revisar los respaldos sin confirmar: " + _error_restic(r)], [], []
     pendientes = []
     for s in json.loads(r.stdout or "[]") or []:
         pend = [t for t in (s.get("tags") or []) if t.startswith("pendiente:")]
@@ -952,8 +1081,19 @@ def _confirmar_pendientes(cfg):
                 descartadas.append((origen, clave))
     quitar(descartadas)
 
-    sin_confirmar, sin_limpiar = [], []
+    sin_confirmar, sin_limpiar, descartados = [], [], []
     for s, email in pendientes:
+        try:
+            problema = _revisar_respaldo(s["id"], (s.get("paths") or [""])[0], cfg)
+        except ErrorRC as e:
+            sin_confirmar.append("{} ({}): {}".format(email, s.get("short_id", s["id"][:8]), e))
+            continue
+        if problema:
+            mensaje, borrado = _descartar(s["id"], email, problema, cfg)
+            if borrado:
+                quitar(anotaciones.get(s["id"], []))
+            descartados.append("{}: {}".format(email, mensaje))
+            continue
         propias = etiquetas.get(s["id"], set())
         etiqueta = next(iter(propias)) if len(propias) == 1 else etiqueta_incompleto(email)
         error = _etiquetar(s["id"], etiqueta, cfg)
@@ -967,7 +1107,7 @@ def _confirmar_pendientes(cfg):
             if error:
                 sin_limpiar.append("{} (parciales viejos): {}".format(email, error))
                 log("ERROR no se pudieron borrar los parciales viejos de {}: {}".format(email, error))
-    return sin_confirmar, sin_limpiar
+    return sin_confirmar, sin_limpiar, descartados
 
 
 def respaldar_cuenta(email, cfg):
@@ -1001,7 +1141,18 @@ def respaldar_cuenta(email, cfg):
                           "usará como completo y se revisará al empezar el próximo respaldo.")
         destino = etiqueta_incompleto(email) if no_leidos else email
         _anotar_pendiente(repo, sid, destino)
-        error_tag = _etiquetar(sid, destino, cfg)
+        try:
+            problema = _revisar_respaldo(sid, ruta, cfg)
+        except ErrorRC as e:
+            # Sin revisar no se confirma: queda pendiente y se revisa al empezar el próximo.
+            problema, error_tag = "", str(e)
+        else:
+            error_tag = "" if problema else _etiquetar(sid, destino, cfg)
+        if problema:
+            mensaje, borrado = _descartar(sid, email, problema, cfg)
+            if borrado:
+                _quitar_pendiente(repo, sid)
+            raise ErrorRC(mensaje)
         if not error_tag:
             _quitar_pendiente(repo, sid)
 
@@ -1107,7 +1258,7 @@ def ejecutar_respaldo(cuentas=None, programado=False):
     todas = not cuentas
     with Candado():
         restic(["unlock", "--quiet"], cfg, timeout=120)
-        errores_conf, errores_limpieza = _confirmar_pendientes(cfg)
+        errores_conf, errores_limpieza, descartados = _confirmar_pendientes(cfg)
         for e in errores_conf:
             log("ERROR no se pudo confirmar un respaldo anterior: " + e)
         sin_buzones = []
@@ -1129,6 +1280,7 @@ def ejecutar_respaldo(cuentas=None, programado=False):
         resultados = [respaldar_cuenta(c, cfg) for c in lista]
         fallas = [r["email"] for r in resultados if r["resultado"] == "ERROR"]
         fallas += ["(sin buzones: {})".format(d) for d in sin_buzones]
+        fallas += ["(respaldo descartado: {})".format(d.split(":", 1)[0]) for d in descartados]
         alertas = [r["email"] for r in resultados if r["resultado"] == "ALERTA"]
 
         mantenimiento = ""
@@ -1153,8 +1305,14 @@ def ejecutar_respaldo(cuentas=None, programado=False):
                          if r.get("retencion_error")] + errores_limpieza
         sin_confirmar = ["{}: {}".format(r["email"], r["sin_confirmar"]) for r in resultados if r.get("sin_confirmar")]
         sin_confirmar += errores_conf
-        if con_error or errores_mant or sin_retencion or sin_buzones or sin_confirmar:
+        if con_error or errores_mant or sin_retencion or sin_buzones or sin_confirmar or descartados:
             partes, asunto = [], []
+            if descartados:
+                asunto.append("se descartaron {} respaldo(s) con archivos ajenos".format(len(descartados)))
+                partes.append("Estos respaldos traían archivos que no son del dueño del buzón. Puede ser que "
+                              "alguien cambiara una carpeta por un enlace simbólico durante el respaldo para "
+                              "copiar archivos de root o de otra cuenta. Revisa esas cuentas:\n\n" + "\n".join(
+                                  "- " + x for x in descartados))
             if con_error:
                 asunto.append("fallaron {} respaldo(s)".format(len(con_error)))
                 partes.append("Estas cuentas no se pudieron respaldar:\n\n" + "\n".join(
@@ -1299,6 +1457,10 @@ def restaurar(email, snap):
         rr = restic(["restore", s["id"], "--target", str(tmp)], cfg, esperar=True)
         if rr.returncode != 0:
             raise ErrorRC("No se pudo descargar el respaldo: " + _error_restic(rr))
+        problema = _revisar_restaurado(tmp, ruta_snap)
+        if problema:
+            log("ALERTA no se restauró el respaldo {} de {}: {}".format(sid, email, problema))
+            raise ErrorRC("No se restauró: el respaldo " + problema)
         origen = tmp / ruta_snap.lstrip("/")
         if not origen.is_dir():
             raise ErrorRC("El respaldo no contiene la carpeta del buzón ({})".format(ruta_snap))
