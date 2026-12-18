@@ -26,7 +26,7 @@ import traceback
 from email.message import EmailMessage
 from pathlib import Path
 
-VERSION = "1.0.7"
+VERSION = "1.0.8"
 
 # --- Rutas -------------------------------------------------------------------
 CONF_DIR = Path("/etc/respaldo-correo")
