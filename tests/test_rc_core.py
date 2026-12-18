@@ -377,6 +377,45 @@ class TestConfirmarPendientes(Base):
     def test_reintentos_sucesivos_queda_el_completo(self):
         self.reintentos_con_el_mismo_prefijo("completo")
 
+    def interrumpir_en_la_etiqueta(self, numero):
+        """El proceso se corta (reinicio, kill) al poner la etiqueta numero `numero`."""
+        class Corte(BaseException):
+            pass
+        cuenta = []
+
+        def tag(args):
+            cuenta.append(args)
+            if len(cuenta) == numero:
+                raise Corte()
+        self.restic.respuestas["tag"] = tag
+        with self.assertRaises(Corte):
+            self.confirmar()
+        del self.restic.respuestas["tag"]
+
+    def test_corte_tras_descartar_una_anotacion_ambigua_no_la_revive(self):
+        # Anotacion ambigua heredada de una version anterior (1.0.4 o 1.0.6).
+        for registro in ({"deadbeef": ANA}, {self.repo(): {"deadbeef": ANA}}):
+            self.restic.repos[BUCKET] = []
+            self.pendiente("deadbeef" + "1" * 56, ANA)
+            self.pendiente("deadbeef" + "2" * 56, ANA)
+            rc.escribir_json(rc.PENDIENTES_FILE, registro)
+            self.interrumpir_en_la_etiqueta(2)
+            self.assertEqual(rc._leer_registro(), {})
+            self.confirmar()
+            self.assertEqual([s["tags"] for s in self.restic.snaps()], [["incompleto:" + ANA]] * 2)
+
+    def test_corte_tras_etiquetar_ya_no_deja_su_anotacion(self):
+        a, b = "1a2b3c4d" + "0" * 56, "5e6f7a8b" + "0" * 56
+        self.pendiente(a, ANA)
+        self.pendiente(b, ANA)
+        rc.escribir_json(rc.PENDIENTES_FILE, {"1a2b3c4d": ANA, self.repo(): {b: ANA}})
+        self.interrumpir_en_la_etiqueta(2)
+        self.assertEqual(self.restic.snaps()[0]["tags"], [ANA])
+        self.assertEqual(rc._leer_registro(), {self.repo(): {b: ANA}})
+        self.confirmar()
+        self.assertEqual(self.restic.snaps()[1]["tags"], [ANA])
+        self.assertEqual(rc._leer_registro(), {})
+
     def test_anotacion_con_un_id_que_ya_estaba_anotado_queda_incompleta(self):
         rc._anotar_pendiente(self.repo(), "deadbeef", "incompleto:" + ANA)
         rc._anotar_pendiente(self.repo(), "deadbeef", ANA)

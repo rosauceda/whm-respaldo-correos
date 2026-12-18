@@ -929,11 +929,15 @@ def _confirmar_pendientes(cfg):
     quitar_viejas = []
 
     def quitar(anotaciones):
+        """Las borra del registro y lo guarda en ese momento: si el proceso se corta a la
+        mitad, una anotacion descartada o ya usada no debe volver a aplicarse."""
         for origen, clave in anotaciones:
             if origen == "propio":
                 propio.pop(clave, None)
             else:
                 quitar_viejas.append(clave)
+        if anotaciones:
+            _guardar_registro(repo, propio, quitar_viejas)
 
     etiquetas, anotaciones, descartadas = {}, {}, []  # por id completo: etiquetas y de donde salen
     for origen, reg in (("propio", propio), ("viejo", viejo)):
@@ -963,7 +967,6 @@ def _confirmar_pendientes(cfg):
             if error:
                 sin_limpiar.append("{} (parciales viejos): {}".format(email, error))
                 log("ERROR no se pudieron borrar los parciales viejos de {}: {}".format(email, error))
-    _guardar_registro(repo, propio, quitar_viejas)
     return sin_confirmar, sin_limpiar
 
 
