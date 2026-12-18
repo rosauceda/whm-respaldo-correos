@@ -87,6 +87,14 @@ bash /usr/local/respaldo-correo/uninstall.sh --purgar   # borra todo (deja una c
 
 Desinstalar nunca borra los respaldos que están en el S3.
 
+## Pruebas
+
+```bash
+python3 -m unittest discover -s tests -v
+```
+
+No necesitan root, restic, cPanel ni S3: restic se simula con un repositorio en memoria y las rutas del sistema se cambian por una carpeta temporal. Cubren el manejo de enlaces simbólicos, la clasificación de respaldos incompletos, la confirmación de los pendientes (incluida la migración desde la 1.0.4), las alertas por correo, la restauración y la configuración.
+
 ## Licencia
 
 MIT. Consulta el archivo [LICENSE](LICENSE).
