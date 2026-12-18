@@ -21,6 +21,7 @@ rm -f /var/cpanel/apps/respaldo_correo.conf
 echo "-> Quitando el respaldo programado y el programa..."
 rm -f /etc/cron.d/respaldo-correo /etc/logrotate.d/respaldo-correo /usr/local/sbin/respaldo-correo
 rm -rf /usr/local/respaldo-correo
+rmdir /home*/.respaldo-correo-restaura 2>/dev/null || true
 
 if [ "$PURGAR" -eq 1 ]; then
   if [ -f /etc/respaldo-correo/restic-password ]; then

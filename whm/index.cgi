@@ -60,6 +60,7 @@ def a_estado(_q, _d):
         "repo_estado": rc.leer_json(rc.REPO_FILE),
         "password_guardada": rc.PASS_GUARDADA_FLAG.exists(),
         "programado": cfg.get("PROGRAMADO") == "1",
+        "alerta_email": bool(cfg.get("ALERTA_EMAIL")),
         "hora": cfg.get("HORA_RESPALDO"),
         "proxima": rc.proxima_ejecucion(cfg),
         "ultima": rc.leer_json(rc.ULTIMA_FILE),

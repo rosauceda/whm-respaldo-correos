@@ -433,6 +433,9 @@ function pintarAvisos(e) {
   if (!e.configurado) aviso("warn", "Falta configurar el almacenamiento S3 para empezar a respaldar.", "Configurar", () => irA("config"));
   else if (!e.repo_estado) aviso("warn", "Prueba la conexión con el S3 e inicializa el repositorio.", "Ir a configuración", () => irA("config"));
   else if (!e.repo_estado.inicializado) aviso(e.repo_estado.conecta ? "warn" : "err", e.repo_estado.mensaje, "Revisar", () => irA("config"));
+  if (e.configurado && e.programado && e.ultima && fecha(e.ultima.fin) && Date.now() - fecha(e.ultima.fin).getTime() > 36 * 3600 * 1000)
+    aviso("err", "El último respaldo general terminó " + hace(e.ultima.fin) + ". El respaldo programado no está corriendo.", "Ver registro", () => irA("registro"));
+  if (e.configurado && !e.alerta_email) aviso("warn", "No hay correo de alertas: si un respaldo falla no te vas a enterar.", "Configurar", () => irA("config"));
   if (!e.password_guardada) aviso("info", "Guarda la contraseña del repositorio en un lugar seguro: sin ella los respaldos no se pueden recuperar.", "Ver contraseña", () => { irA("config"); setTimeout(() => $("#b-pass").focus(), 200); });
   (e.avisos || []).forEach(t => aviso("err", t));
 }
@@ -602,11 +605,17 @@ function pintarCuentas(buzones, seleccion) {
       h("div", { class: "dominio-cab" }, h("div", {}, h("strong", {}, dom), h("span", { class: "sub" }, "  ·  " + cuentas.length + " cuenta(s)")),
         h("label", { class: "check" }, chkDom, "Todas, incluidas las que se creen después")), grid));
   }
-  const huerfanas = [...sel].filter(e => !e.startsWith("@") && !conocidos.has(e));
+  // Lo seleccionado que ahora no aparece en el servidor se muestra marcado para no
+  // perderlo al guardar (un dominio puede faltar un momento, o no tener buzones todavía).
+  const existe = dom => Object.prototype.hasOwnProperty.call(buzones, dom);
+  const huerfanas = [...sel].filter(e => e.startsWith("@") ? !existe(e.slice(1)) : !conocidos.has(e));
   if (huerfanas.length) {
     const grid = h("div", { class: "cuentas-grid" });
-    huerfanas.forEach(e => grid.append(h("label", { class: "check", "data-busca": e }, h("input", { type: "checkbox", "data-email": e, checked: true }), e)));
-    cont.append(h("div", { class: "dominio" }, h("div", { class: "dominio-cab" }, h("strong", {}, "En la lista pero no existen en el servidor")), grid));
+    huerfanas.forEach(e => grid.append(h("label", { class: "check", "data-busca": e },
+      e.startsWith("@") ? h("input", { type: "checkbox", "data-dominio": e.slice(1), checked: true })
+                        : h("input", { type: "checkbox", "data-email": e, checked: true }),
+      e.startsWith("@") ? e.slice(1) + " (todas sus cuentas)" : e)));
+    cont.append(h("div", { class: "dominio" }, h("div", { class: "dominio-cab" }, h("strong", {}, "En la lista, pero no se encontraron en el servidor")), grid));
   }
   if (!Object.keys(buzones).length) cont.append(h("div", { class: "vacio" }, "No se encontraron buzones en el servidor."));
   contarSeleccion();

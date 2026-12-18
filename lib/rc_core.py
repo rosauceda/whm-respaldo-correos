@@ -17,8 +17,11 @@ import secrets
 import shlex
 import shutil
 import socket
+import stat
 import subprocess
 import sys
+import tempfile
+import time
 import traceback
 from email.message import EmailMessage
 from pathlib import Path
@@ -284,6 +287,7 @@ def _entero(datos, clave, minimo, maximo, errores, etiqueta):
 def actualizar_config(datos):
     """Valida y guarda la configuración que manda la pantalla de WHM."""
     cfg = leer_config()
+    bucket_anterior = cfg.get("S3_BUCKET", "")
     errores = []
 
     proveedor = datos.get("S3_PROVEEDOR", "aws")
@@ -351,6 +355,10 @@ def actualizar_config(datos):
     repo_anterior = repositorio(leer_config())
     if bucket:
         cfg["RESTIC_REPOSITORY"] = repositorio(cfg)
+    elif bucket_anterior:
+        # Se vacio el bucket: no seguir respaldando al repositorio anterior sin que se vea.
+        # (Si nunca hubo bucket, RESTIC_REPOSITORY viene de una configuracion migrada y se conserva.)
+        cfg["RESTIC_REPOSITORY"] = ""
     escribir_config(cfg)
     escribir_cuentas_cfg(entradas_ok)
     actualizar_cron(cfg)
@@ -448,15 +456,32 @@ def ruta_buzon(email):
     return usuario, home_de(usuario) / "mail" / dominio / cuenta
 
 
+def verificar_carpeta_buzon(usuario, ruta):
+    """Revisa que mail/, el dominio y la cuenta sean carpetas reales y no enlaces
+    simbolicos. El usuario de cPanel controla su home: con un enlace podria hacer que
+    root respalde (y despues le restaure) el correo de otra cuenta o archivos de root."""
+    home = home_de(usuario)
+    actual = home
+    for parte in ruta.relative_to(home).parts:
+        actual = actual / parte
+        try:
+            modo = os.lstat(str(actual)).st_mode
+        except FileNotFoundError:
+            raise ErrorRC("No existe el buzón ({})".format(ruta))
+        if not stat.S_ISDIR(modo):
+            raise ErrorRC("{} no es una carpeta normal (¿enlace simbólico?); no se respalda".format(actual))
+
+
 def listar_buzones():
     """{dominio: [cuentas]} con los buzones que existen en el servidor."""
     resultado = {}
     for dominio, usuario in sorted(dominios_usuarios().items()):
         try:
-            base = home_de(usuario) / "mail" / dominio
+            home = home_de(usuario)
         except ErrorRC:
             continue
-        if not base.is_dir():
+        base = home / "mail" / dominio
+        if (home / "mail").is_symlink() or base.is_symlink() or not base.is_dir():
             continue
         cuentas = sorted(p.name.lower() for p in base.iterdir()
                          if p.is_dir() and not p.is_symlink() and LOCAL_RE.match(p.name))
@@ -666,10 +691,28 @@ def enviar_alerta(cfg, asunto, cuerpo):
     msg["Subject"] = "[Respaldo de correo] {}".format(asunto)
     msg.set_content(cuerpo + "\n\n-- \nWHM > Plugins > Respaldo de Correo ({})\n".format(socket.getfqdn()))
     try:
-        subprocess.run(["/usr/sbin/sendmail", "-t", "-oi"], input=msg.as_bytes(),
-                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=60)
+        r = subprocess.run(["/usr/sbin/sendmail", "-t", "-oi"], input=msg.as_bytes(),
+                           stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=60)
+        if r.returncode != 0:
+            log("AVISO sendmail rechazó la alerta para {} (código {}): {}".format(
+                destino, r.returncode, recortar(r.stderr.decode("utf-8", "replace"), 300)))
     except (OSError, subprocess.TimeoutExpired):
         log("AVISO no se pudo enviar el correo de alerta a {}".format(destino))
+
+
+def _lectura_incompleta(r):
+    """Para el codigo 3 de restic (el respaldo se guardo, pero faltaron archivos por leer).
+
+    Regresa los errores que importan. Los archivos que desaparecieron a media copia no
+    cuentan: en Maildir es normal que Dovecot mueva un correo de new/ a cur/ o lo borre.
+    Si restic no explica el codigo 3, se toma como incompleto (mejor una alerta de mas).
+    """
+    lineas = [x.strip() for x in (r.stderr or "").splitlines() if x.strip()]
+    desaparecidos = [x for x in lineas if "no such file or directory" in x.lower()]
+    otros = [x for x in lineas if x.lower().startswith("error") and x not in desaparecidos]
+    if desaparecidos and not otros:
+        return []
+    return otros or lineas or ["restic terminó con código 3 sin explicar qué no pudo leer"]
 
 
 def respaldar_cuenta(email, cfg):
@@ -679,14 +722,20 @@ def respaldar_cuenta(email, cfg):
     estado = {"email": email, "fecha": ahora_iso(), "ultimo_ok": anterior.get("ultimo_ok", ""),
               "tam": previo, "tam_previo": previo, "resultado": "ERROR", "mensaje": ""}
     try:
-        _usuario, ruta = ruta_buzon(email)
-        if not ruta.is_dir():
-            raise ErrorRC("No existe el buzón ({})".format(ruta))
+        usuario, ruta = ruta_buzon(email)
+        verificar_carpeta_buzon(usuario, ruta)
         tam = tamano(ruta)
         r = restic(["backup", str(ruta), "--tag", email, "--quiet"], cfg)
         mensajes = []
         if r.returncode == 3:
-            mensajes.append("Algunos archivos cambiaron durante el respaldo (normal si estaba llegando correo).")
+            no_leidos = _lectura_incompleta(r)
+            if no_leidos:
+                # No se marca OK ni se aplica la retencion: un respaldo incompleto no
+                # debe ir desplazando a los completos.
+                raise ErrorRC("Respaldo incompleto: restic no pudo leer {} archivo(s); se guardó un "
+                              "respaldo parcial y no se aplicó la retención. {}".format(
+                                  len(no_leidos), recortar("\n".join(no_leidos), 400)))
+            mensajes.append("Algunos correos se movieron o borraron mientras se respaldaba (normal si estaba llegando correo).")
         elif r.returncode != 0:
             raise ErrorRC(_error_restic(r))
 
@@ -711,7 +760,9 @@ def respaldar_cuenta(email, cfg):
                          "--keep-daily", cfg["KEEP_DAILY"], "--keep-weekly", cfg["KEEP_WEEKLY"],
                          "--keep-monthly", cfg["KEEP_MONTHLY"]], cfg)
             if rf.returncode != 0:
-                mensajes.append("No se pudo aplicar la retención: " + _error_restic(rf))
+                estado["resultado"] = "ALERTA"
+                estado["retencion_error"] = _error_restic(rf)
+                mensajes.append("No se pudo aplicar la retención: " + estado["retencion_error"])
         estado["mensaje"] = " ".join(mensajes)
     except ErrorRC as e:
         estado["mensaje"] = str(e)
@@ -724,17 +775,29 @@ def respaldar_cuenta(email, cfg):
 
 
 class Candado:
-    """Evita que dos respaldos corran al mismo tiempo (el segundo espera)."""
+    """Evita que dos respaldos corran al mismo tiempo. El segundo espera su turno, pero
+    no para siempre: si el primero se colgo, hay que enterarse."""
+
+    ESPERA_MAX = 6 * 3600
 
     def __enter__(self):
         STATE_DIR.mkdir(parents=True, exist_ok=True)
         self.f = open(str(LOCK_FILE), "w")
-        try:
-            fcntl.flock(self.f, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except OSError:
-            log("Hay otro respaldo en curso; esperando turno...")
-            fcntl.flock(self.f, fcntl.LOCK_EX)
-        return self
+        limite = time.monotonic() + self.ESPERA_MAX
+        avisado = False
+        while True:
+            try:
+                fcntl.flock(self.f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                return self
+            except OSError:
+                if time.monotonic() >= limite:
+                    self.f.close()
+                    raise ErrorRC("Otro respaldo lleva más de {} horas en curso; revisa si se quedó "
+                                  "colgado (pestaña Registro).".format(self.ESPERA_MAX // 3600))
+                if not avisado:
+                    log("Hay otro respaldo en curso; esperando turno...")
+                    avisado = True
+                time.sleep(30)
 
     def __exit__(self, *exc):
         fcntl.flock(self.f, fcntl.LOCK_UN)
@@ -758,21 +821,38 @@ def ejecutar_respaldo(cuentas=None, programado=False):
         alertas = [r["email"] for r in resultados if r["resultado"] == "ALERTA"]
 
         mantenimiento = ""
+        errores_mant = []
         if programado and ahora().isoweekday() == 7:
             log("Mantenimiento semanal: prune y check del repositorio")
             for paso in (["prune", "--quiet"], ["check", "--quiet"]):
                 r = restic(paso, cfg)
                 if r.returncode != 0:
                     fallas.append("(mantenimiento: {})".format(paso[0]))
+                    errores_mant.append("- restic {}: {}".format(paso[0], _error_restic(r)))
                     log("ERROR mantenimiento {}: {}".format(paso[0], _error_restic(r)))
             mantenimiento = "prune y check"
 
-        if fallas:
-            detalle = "\n".join("- {}: {}".format(r["email"], r["mensaje"])
-                                for r in resultados if r["resultado"] == "ERROR")
-            enviar_alerta(cfg, "Fallaron {} respaldo(s)".format(len(fallas)),
-                          "Estas cuentas no se pudieron respaldar:\n\n{}\n\nRevisa el registro en "
-                          "WHM > Plugins > Respaldo de Correo > Registro.".format(detalle or ", ".join(fallas)))
+        con_error = [r for r in resultados if r["resultado"] == "ERROR"]
+        sin_retencion = [r for r in resultados if r.get("retencion_error")]
+        if con_error or errores_mant or sin_retencion:
+            partes, asunto = [], []
+            if con_error:
+                asunto.append("fallaron {} respaldo(s)".format(len(con_error)))
+                partes.append("Estas cuentas no se pudieron respaldar:\n\n" + "\n".join(
+                    "- {}: {}".format(r["email"], r["mensaje"]) for r in con_error))
+            if errores_mant:
+                asunto.append("falló el mantenimiento del repositorio")
+                partes.append("Falló el mantenimiento semanal del repositorio. Si falló 'check', el "
+                              "repositorio puede estar dañado:\n\n" + "\n".join(errores_mant))
+            if sin_retencion:
+                asunto.append("no se aplicó la retención en {} cuenta(s)".format(len(sin_retencion)))
+                partes.append("Se respaldaron, pero no se pudieron borrar los respaldos vencidos "
+                              "(el repositorio va a seguir creciendo):\n\n" + "\n".join(
+                                  "- {}: {}".format(r["email"], r["retencion_error"]) for r in sin_retencion))
+            asunto = ", ".join(asunto)
+            enviar_alerta(cfg, asunto[0].upper() + asunto[1:],
+                          "\n\n".join(partes) + "\n\nRevisa el registro en "
+                          "WHM > Plugins > Respaldo de Correo > Registro.")
         if todas:
             escribir_json(ULTIMA_FILE, {
                 "inicio": inicio, "fin": ahora_iso(), "programado": programado,
@@ -787,12 +867,41 @@ def ejecutar_respaldo(cuentas=None, programado=False):
 # =============================================================================
 # Restauracion
 # =============================================================================
+def _carpeta_temporal_restauracion(home):
+    """Crea la carpeta temporal donde se descarga un respaldo antes de importarlo.
+
+    Va junto a los home (misma particion, por el espacio) dentro de una carpeta de root.
+    No puede ir dentro del home del usuario: ahi el usuario puede renombrarla y poner en
+    su lugar un enlace simbolico a / o a /etc mientras root trabaja en ella.
+    """
+    base = home.parent
+    st = os.lstat(str(base))
+    if not stat.S_ISDIR(st.st_mode) or st.st_uid != 0 or st.st_mode & 0o022:
+        raise ErrorRC("{} debe ser una carpeta de root sin permiso de escritura para otros".format(base))
+    contenedor = base / ".respaldo-correo-restaura"
+    try:
+        os.mkdir(str(contenedor), 0o711)
+    except FileExistsError:
+        pass
+    st = os.lstat(str(contenedor))
+    if not stat.S_ISDIR(st.st_mode) or st.st_uid != 0:
+        raise ErrorRC("{} debe ser una carpeta de root".format(contenedor))
+    os.chmod(str(contenedor), 0o711)  # el usuario la atraviesa para que doveadm lea lo restaurado
+    return Path(tempfile.mkdtemp(prefix="r-", dir=str(contenedor)))  # 700, de root
+
+
 def _chown_recursivo(raiz, usuario):
+    """Pasa lo restaurado al usuario sin seguir enlaces simbolicos.
+
+    Va de abajo hacia arriba con descriptores (os.fwalk) y cambia la raiz al final:
+    mientras tanto la raiz sigue siendo de root con permisos 700 y el usuario no
+    puede tocar nada de adentro.
+    """
     info = pwd.getpwnam(usuario)
-    for actual, dirs, archivos in os.walk(str(raiz)):
-        os.lchown(actual, info.pw_uid, info.pw_gid)
+    for _actual, dirs, archivos, dfd in os.fwalk(str(raiz), topdown=False):
         for nombre in dirs + archivos:
-            os.lchown(os.path.join(actual, nombre), info.pw_uid, info.pw_gid)
+            os.chown(nombre, info.pw_uid, info.pw_gid, dir_fd=dfd, follow_symlinks=False)
+    os.chown(str(raiz), info.pw_uid, info.pw_gid, follow_symlinks=False)
 
 
 def _dovecot(programa, args, timeout=None):
@@ -845,10 +954,10 @@ def restaurar(email, snap):
     carpeta = "Restaurado-{}".format(etiqueta)
     ruta_snap = (s.get("paths") or [""])[0]
 
-    tmp = home_de(usuario) / ".respaldo-correo-restaura-{}-{}".format(sid, os.getpid())
+    tmp = None
     log("Restaurando {} snapshot {} ({}) en la carpeta {}".format(email, sid, etiqueta, carpeta))
     try:
-        tmp.mkdir(mode=0o700)
+        tmp = _carpeta_temporal_restauracion(home_de(usuario))
         rr = restic(["restore", s["id"], "--target", str(tmp)], cfg)
         if rr.returncode != 0:
             raise ErrorRC("No se pudo descargar el respaldo: " + _error_restic(rr))
@@ -886,7 +995,8 @@ def restaurar(email, snap):
         if d is None or d.returncode != 0:
             raise ErrorRC("doveadm import falló: " + recortar(errores[-1] if errores else ""))
     finally:
-        shutil.rmtree(str(tmp), ignore_errors=True)
+        if tmp is not None:
+            shutil.rmtree(str(tmp), ignore_errors=True)
     log("OK restauración de {} ({}) en la carpeta {}".format(email, sid, carpeta))
     return {"email": email, "snapshot": sid, "fecha": fecha.strftime("%Y-%m-%d %H:%M") if fecha else "",
             "carpeta": carpeta}
@@ -929,11 +1039,43 @@ def _ruta_trabajo(jid, ext="json"):
     return JOBS_DIR / "{}.{}".format(jid, ext)
 
 
+def _trabajo_vivo(t):
+    """Si su proceso sigue corriendo. Un trabajo que fallo al arrancar o que se corto
+    (reinicio del servidor) se quedaria "en curso" para siempre y bloquearia repetirlo."""
+    if t.get("estado") == "en_cola":
+        # Pasa a "ejecutando" en cuanto arranca el proceso: unos segundos.
+        creado = _fecha_local(t.get("creado", ""))
+        return creado is not None and ahora() - creado < dt.timedelta(minutes=10)
+    try:
+        cmdline = Path("/proc/{}/cmdline".format(int(t.get("pid")))).read_bytes()
+    except (OSError, TypeError, ValueError):
+        return False
+    return t.get("id", "").encode() in cmdline
+
+
+def _revisar_interrumpido(t):
+    """Marca como error un trabajo en curso cuyo proceso ya no existe."""
+    if t.get("estado") not in ("en_cola", "ejecutando") or _trabajo_vivo(t):
+        return t
+    ruta = _ruta_trabajo(t.get("id", ""))
+    actual = leer_json(ruta) or {}
+    if actual.get("estado") != t.get("estado"):
+        return actual or t  # termino justo ahora
+    actual.update({"estado": "error", "fin": ahora_iso(),
+                   "mensaje": "El trabajo se interrumpió sin terminar (falló al arrancar o se reinició "
+                              "el servidor). Puedes volver a lanzarlo."})
+    escribir_json(ruta, actual)
+    log("Trabajo {} marcado como interrumpido".format(t.get("id")))
+    return actual
+
+
 def trabajos_activos():
     activos = []
     for t in trabajos_recientes(30):
         if t.get("estado") in ("en_cola", "ejecutando"):
-            activos.append(t)
+            t = _revisar_interrumpido(t)
+            if t.get("estado") in ("en_cola", "ejecutando"):
+                activos.append(t)
     return activos
 
 
@@ -979,6 +1121,7 @@ def leer_trabajo(jid, lineas_log=60):
     t = leer_json(_ruta_trabajo(jid))
     if not t:
         raise ErrorRC("No existe ese trabajo")
+    t = _revisar_interrumpido(t)
     try:
         texto = _ruta_trabajo(jid, "log").read_text(encoding="utf-8", errors="replace")
         t["log"] = "\n".join(texto.splitlines()[-lineas_log:])
@@ -1109,6 +1252,17 @@ def main(argv):
             return 0
         print(AYUDA.format(v=VERSION, cron=CRON_FILE), file=sys.stderr)
         return 2
-    except ErrorRC as e:
-        log("ERROR: {}".format(e))
+    except Exception as e:  # noqa: BLE001
+        if isinstance(e, ErrorRC):
+            log("ERROR: {}".format(e))
+            detalle = str(e)
+        else:
+            log_excepcion("comando " + cmd)
+            detalle = "Error interno: {}".format(e)
+        # cron descarta la salida: si el respaldo programado no pudo ni empezar
+        # (sin configurar, sin cuentas, otro colgado, error interno), avisar por correo.
+        if cmd == "respaldar" and "--programado" in args:
+            enviar_alerta(leer_config(), "No se hizo el respaldo programado",
+                          "El respaldo programado no se pudo hacer:\n\n{}\n\nRevisa "
+                          "WHM > Plugins > Respaldo de Correo.".format(detalle))
         return 1
