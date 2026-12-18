@@ -7,6 +7,7 @@ Plugin de WHM que respalda buzones de correo de cPanel en un almacenamiento S3 (
 - **Restauración sin riesgo:** lo restaurado aparece en una carpeta `Restaurado-AAAA-MM-DD_HHMM` del mismo buzón. No borra ni sobrescribe correos.
 - **Retención escalonada:** por ejemplo 14 diarios, 8 semanales y 12 mensuales.
 - **Alertas por correo:** cuando un buzón se reduce de golpe (por ejemplo, alguien borró todo) o cuando falla un respaldo.
+- **Verificación semanal:** los domingos revisa el repositorio y descarga al azar un 5 % de los datos para comprobar que no estén dañados. Esa descarga puede tener costo en tu proveedor de S3.
 - **Solo root:** aparece en WHM → Plugins y exige sesión de root.
 
 ## Requisitos

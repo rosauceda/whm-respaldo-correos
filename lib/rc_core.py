@@ -26,7 +26,7 @@ import traceback
 from email.message import EmailMessage
 from pathlib import Path
 
-VERSION = "1.0.2"
+VERSION = "1.0.3"
 
 # --- Rutas -------------------------------------------------------------------
 CONF_DIR = Path("/etc/respaldo-correo")
@@ -37,6 +37,8 @@ STATE_DIR = Path("/var/lib/respaldo-correo")
 ESTADO_DIR = STATE_DIR / "estado"
 JOBS_DIR = STATE_DIR / "trabajos"
 ULTIMA_FILE = STATE_DIR / "ultima_ejecucion.json"
+PROGRAMADO_FILE = STATE_DIR / "ultimo_programado.json"      # cuando arranco el ultimo respaldo de cron
+PROGRAMADO_DESDE_FILE = STATE_DIR / "programado_desde.json"  # cuando se programo el horario actual
 REPO_FILE = STATE_DIR / "repositorio.json"
 PASS_GUARDADA_FLAG = STATE_DIR / "password_guardada"
 LOCK_FILE = STATE_DIR / "respaldo.lock"
@@ -367,8 +369,26 @@ def actualizar_config(datos):
             REPO_FILE.unlink()
         except OSError:
             pass
+        _reiniciar_estados()
     log("Configuración actualizada desde WHM")
     return cfg
+
+
+def _reiniciar_estados():
+    """Al cambiar de repositorio, lo respaldado en el anterior no esta en el nuevo: las
+    cuentas dejan de verse "OK" hasta su primer respaldo ahi. Se conserva el tamaño del
+    buzon, que sirve para detectar si se vacia de golpe."""
+    for email in estados_guardados():
+        est = leer_estado(email) or {}
+        est.update({"resultado": "", "fecha": "", "ultimo_ok": "",
+                    "mensaje": "Se cambió el repositorio: todavía no hay respaldo en el nuevo."})
+        est.pop("retencion_error", None)
+        escribir_json(archivo_estado(email), est)
+    try:
+        ULTIMA_FILE.unlink()
+    except OSError:
+        pass
+    log("Se cambió el repositorio: se reinició el estado de las cuentas")
 
 
 def asegurar_password():
@@ -526,6 +546,14 @@ def resolver_cuentas(entradas=None, buzones=None):
     return sorted(set(cuentas))
 
 
+def dominios_sin_buzones(entradas=None, buzones=None):
+    """Los "@dominio" seleccionados de los que no se encontro ningun buzon (cuenta borrada,
+    movida o suspendida, o un problema al leer /etc/userdomains): no deben pasar en silencio."""
+    entradas = leer_cuentas_cfg() if entradas is None else entradas
+    buzones = listar_buzones() if buzones is None else buzones
+    return [e for e in entradas if e.startswith("@") and not buzones.get(e[1:])]
+
+
 def tamano(ruta):
     try:
         r = subprocess.run(["du", "-sb", str(ruta)], stdout=subprocess.PIPE,
@@ -646,7 +674,8 @@ def snapshots(email):
     email = normalizar_email(email)
     cfg = leer_config()
     verificar_configurado(cfg)
-    r = restic(["snapshots", "--json", "--tag", email], cfg, timeout=180)
+    # Dos --tag: los completos y los parciales de esta cuenta.
+    r = restic(["snapshots", "--json", "--tag", email, "--tag", etiqueta_incompleto(email)], cfg, timeout=180)
     if r.returncode != 0:
         raise ErrorRC(_error_restic(r))
     lista = []
@@ -659,6 +688,7 @@ def snapshots(email):
             "fecha_iso": fecha.isoformat(timespec="seconds") if fecha else "",
             "tam": resumen.get("total_bytes_processed"),
             "archivos": resumen.get("total_files_processed"),
+            "incompleto": etiqueta_incompleto(email) in (s.get("tags") or []),
         })
     lista.sort(key=lambda x: x["fecha_iso"], reverse=True)
     return lista
@@ -700,19 +730,62 @@ def enviar_alerta(cfg, asunto, cuerpo):
         log("AVISO no se pudo enviar el correo de alerta a {}".format(destino))
 
 
+MAX_DESAPARECIDOS = 50  # correos que pueden moverse durante un respaldo sin que cuente como incompleto
+_DESAPARECIDO_RE = re.compile(r"(/.*): no such file or directory\s*$", re.I)
+
+
+def _desaparicion_normal(ruta):
+    """Si es normal que ese archivo desaparezca a media copia: un correo que Dovecot movio
+    de new/ a cur/ o borro, o un archivo interno de Dovecot que se reescribe. Una carpeta
+    completa que desaparece (o un archivo de mdbox) no es normal: falta correo en el respaldo."""
+    p = Path(ruta)
+    return (p.parent.name in ("cur", "new", "tmp") or p.name.startswith("dovecot")
+            or p.name == "maildirsize")
+
+
 def _lectura_incompleta(r):
     """Para el codigo 3 de restic (el respaldo se guardo, pero faltaron archivos por leer).
 
-    Regresa los errores que importan. Los archivos que desaparecieron a media copia no
-    cuentan: en Maildir es normal que Dovecot mueva un correo de new/ a cur/ o lo borre.
-    Si restic no explica el codigo 3, se toma como incompleto (mejor una alerta de mas).
+    Regresa los problemas que importan, o [] si solo desaparecieron unos cuantos correos
+    mientras se respaldaba. Si restic no explica el codigo 3, se toma como incompleto
+    (mejor una alerta de mas que un respaldo incompleto marcado como bueno).
     """
     lineas = [x.strip() for x in (r.stderr or "").splitlines() if x.strip()]
-    desaparecidos = [x for x in lineas if "no such file or directory" in x.lower()]
-    otros = [x for x in lineas if x.lower().startswith("error") and x not in desaparecidos]
-    if desaparecidos and not otros:
-        return []
-    return otros or lineas or ["restic terminó con código 3 sin explicar qué no pudo leer"]
+    errores = [x for x in lineas
+               if x.lower().startswith("error") or "no such file or directory" in x.lower()]
+    if not errores:
+        return lineas or ["restic terminó con código 3 sin explicar qué no pudo leer"]
+    normales, otros = [], []
+    for x in errores:
+        m = _DESAPARECIDO_RE.search(x)
+        (normales if m and _desaparicion_normal(m.group(1)) else otros).append(x)
+    if otros:
+        return otros
+    if len(normales) > MAX_DESAPARECIDOS:
+        return ["Desaparecieron {} correos mientras se respaldaba (¿se movió o borró una carpeta?)".format(
+            len(normales))]
+    return []
+
+
+def etiqueta_incompleto(email):
+    return "incompleto:" + email
+
+
+def _marcar_incompleto(email, cfg):
+    """Cambia la etiqueta del respaldo parcial que se acaba de guardar: deja de ser
+    "email" y pasa a ser "incompleto:email". Asi no lo elige "restaurar latest", no ocupa
+    el lugar de un respaldo completo en la retencion y en la pantalla se ve como incompleto.
+    Se conservan los ultimos 7 parciales: si el problema sigue, son lo mas reciente que hay."""
+    r = restic(["snapshots", "--json", "--tag", email, "--latest", "1"], cfg, timeout=180)
+    lista = json.loads(r.stdout or "[]") if r.returncode == 0 else []
+    if not lista:
+        return "No se pudo identificar el respaldo parcial para marcarlo: " + _error_restic(r)
+    ultimo = max(lista, key=lambda s: _fecha_local(s.get("time", "")) or ahora())
+    rt = restic(["tag", "--set", etiqueta_incompleto(email), ultimo["id"]], cfg, timeout=300)
+    if rt.returncode != 0:
+        return "No se pudo marcar el respaldo parcial: " + _error_restic(rt)
+    restic(["forget", "--tag", etiqueta_incompleto(email), "--keep-last", "7", "--quiet"], cfg)
+    return ""
 
 
 def respaldar_cuenta(email, cfg):
@@ -730,11 +803,13 @@ def respaldar_cuenta(email, cfg):
         if r.returncode == 3:
             no_leidos = _lectura_incompleta(r)
             if no_leidos:
-                # No se marca OK ni se aplica la retencion: un respaldo incompleto no
-                # debe ir desplazando a los completos.
-                raise ErrorRC("Respaldo incompleto: restic no pudo leer {} archivo(s); se guardó un "
-                              "respaldo parcial y no se aplicó la retención. {}".format(
-                                  len(no_leidos), recortar("\n".join(no_leidos), 400)))
+                # No se marca OK ni se aplica la retencion, y el respaldo parcial se marca
+                # aparte para que no desplace ni se confunda con los completos.
+                problema = _marcar_incompleto(email, cfg)
+                raise ErrorRC("Respaldo incompleto: se guardó un respaldo parcial (marcado como "
+                              "incompleto) y no se aplicó la retención. {}{}".format(
+                                  recortar("\n".join(no_leidos), 400),
+                                  " " + problema if problema else ""))
             mensajes.append("Algunos correos se movieron o borraron mientras se respaldaba (normal si estaba llegando correo).")
         elif r.returncode != 0:
             raise ErrorRC(_error_restic(r))
@@ -774,6 +849,17 @@ def respaldar_cuenta(email, cfg):
     return estado
 
 
+# El check semanal descarga al azar esta parte de los datos y la compara con su hash:
+# detecta archivos danados en el S3 antes de necesitarlos. Cada semana toca otra muestra.
+MUESTRA_CHECK = "5%"
+
+
+def _opcion_no_soportada(r):
+    """Si restic rechazo --read-data-subset (version vieja), no si encontro danos."""
+    texto = ((r.stderr or "") + (r.stdout or "")).lower()
+    return "unknown flag" in texto or "read-data-subset" in texto
+
+
 class Candado:
     """Evita que dos respaldos corran al mismo tiempo. El segundo espera su turno, pero
     no para siempre: si el primero se colgo, hay que enterarse."""
@@ -811,21 +897,38 @@ def ejecutar_respaldo(cuentas=None, programado=False):
     todas = not cuentas
     with Candado():
         restic(["unlock", "--quiet"], cfg, timeout=120)
-        lista = resolver_cuentas() if todas else sorted({normalizar_email(c) for c in cuentas})
+        sin_buzones = []
+        if todas:
+            entradas, buzones = leer_cuentas_cfg(), listar_buzones()
+            lista = resolver_cuentas(entradas, buzones)
+            sin_buzones = dominios_sin_buzones(entradas, buzones)
+        else:
+            lista = sorted({normalizar_email(c) for c in cuentas})
         if not lista:
+            if sin_buzones:
+                raise ErrorRC("No se encontraron buzones en los dominios seleccionados: {}".format(
+                    ", ".join(d[1:] for d in sin_buzones)))
             raise ErrorRC("No hay cuentas seleccionadas para respaldar (pestaña Configuración).")
         inicio = ahora_iso()
         log("Inicio de respaldo {} de {} cuenta(s)".format("programado" if programado else "manual", len(lista)))
+        for d in sin_buzones:
+            log("ERROR el dominio {} está seleccionado, pero no se encontraron buzones".format(d[1:]))
         resultados = [respaldar_cuenta(c, cfg) for c in lista]
         fallas = [r["email"] for r in resultados if r["resultado"] == "ERROR"]
+        fallas += ["(sin buzones: {})".format(d) for d in sin_buzones]
         alertas = [r["email"] for r in resultados if r["resultado"] == "ALERTA"]
 
         mantenimiento = ""
         errores_mant = []
         if programado and ahora().isoweekday() == 7:
-            log("Mantenimiento semanal: prune y check del repositorio")
-            for paso in (["prune", "--quiet"], ["check", "--quiet"]):
+            log("Mantenimiento semanal: prune y check del repositorio (leyendo el {} de los datos)".format(
+                MUESTRA_CHECK))
+            for paso in (["prune", "--quiet"], ["check", "--quiet", "--read-data-subset=" + MUESTRA_CHECK]):
                 r = restic(paso, cfg)
+                if r.returncode != 0 and paso[0] == "check" and _opcion_no_soportada(r):
+                    log("AVISO esta versión de restic no acepta --read-data-subset={}; se verificó el "
+                        "repositorio sin leer los datos. Actualiza restic.".format(MUESTRA_CHECK))
+                    r = restic(["check", "--quiet"], cfg)
                 if r.returncode != 0:
                     fallas.append("(mantenimiento: {})".format(paso[0]))
                     errores_mant.append("- restic {}: {}".format(paso[0], _error_restic(r)))
@@ -834,12 +937,17 @@ def ejecutar_respaldo(cuentas=None, programado=False):
 
         con_error = [r for r in resultados if r["resultado"] == "ERROR"]
         sin_retencion = [r for r in resultados if r.get("retencion_error")]
-        if con_error or errores_mant or sin_retencion:
+        if con_error or errores_mant or sin_retencion or sin_buzones:
             partes, asunto = [], []
             if con_error:
                 asunto.append("fallaron {} respaldo(s)".format(len(con_error)))
                 partes.append("Estas cuentas no se pudieron respaldar:\n\n" + "\n".join(
                     "- {}: {}".format(r["email"], r["mensaje"]) for r in con_error))
+            if sin_buzones:
+                asunto.append("{} dominio(s) sin buzones".format(len(sin_buzones)))
+                partes.append("Estos dominios están seleccionados, pero no se encontró ningún buzón y no "
+                              "se respaldaron (¿se borró, movió o suspendió la cuenta?):\n\n" + "\n".join(
+                                  "- {}".format(d[1:]) for d in sin_buzones))
             if errores_mant:
                 asunto.append("falló el mantenimiento del repositorio")
                 partes.append("Falló el mantenimiento semanal del repositorio. Si falló 'check', el "
@@ -853,15 +961,16 @@ def ejecutar_respaldo(cuentas=None, programado=False):
             enviar_alerta(cfg, asunto[0].upper() + asunto[1:],
                           "\n\n".join(partes) + "\n\nRevisa el registro en "
                           "WHM > Plugins > Respaldo de Correo > Registro.")
+        ok = len([r for r in resultados if r["resultado"] == "OK"])
         if todas:
             escribir_json(ULTIMA_FILE, {
                 "inicio": inicio, "fin": ahora_iso(), "programado": programado,
-                "cuentas": len(lista), "ok": len(lista) - len([f for f in fallas if "@" in f]),
+                "cuentas": len(lista), "ok": ok,
                 "fallas": fallas, "alertas": alertas, "mantenimiento": mantenimiento,
             })
-        log("Fin de respaldo: {} cuenta(s), {} con error, {} con alerta".format(
-            len(lista), len(fallas), len(alertas)))
-        return {"cuentas": len(lista), "fallas": fallas, "alertas": alertas}
+        log("Fin de respaldo: {} cuenta(s), {} OK, {} con alerta, {} con error".format(
+            len(lista), ok, len(alertas), len(fallas)))
+        return {"cuentas": len(lista), "ok": ok, "fallas": fallas, "alertas": alertas}
 
 
 # =============================================================================
@@ -935,6 +1044,7 @@ def restaurar(email, snap):
     verificar_configurado(cfg)
     usuario, _ruta = ruta_buzon(email)
     if snap == "latest":
+        # Solo los completos llevan la etiqueta del correo: "latest" nunca elige un parcial.
         r = restic(["snapshots", "--json", "--tag", email, "--latest", "1"], cfg, timeout=180)
     elif SNAP_RE.match(snap or ""):
         r = restic(["snapshots", "--json", snap], cfg, timeout=180)
@@ -944,10 +1054,15 @@ def restaurar(email, snap):
         raise ErrorRC(_error_restic(r))
     lista = json.loads(r.stdout or "[]") or []
     if not lista:
-        raise ErrorRC("No se encontró ese respaldo")
-    s = lista[-1]
-    if email not in (s.get("tags") or []):
+        raise ErrorRC("No se encontró un respaldo completo de {}".format(email) if snap == "latest"
+                      else "No se encontró ese respaldo")
+    # --latest 1 da uno por cada ruta (si la cuenta cambio de usuario de cPanel): el mas nuevo.
+    s = max(lista, key=lambda x: _fecha_local(x.get("time", "")) or ahora())
+    etiquetas = s.get("tags") or []
+    if email not in etiquetas and etiqueta_incompleto(email) not in etiquetas:
         raise ErrorRC("Ese respaldo no pertenece a {}".format(email))
+    if etiqueta_incompleto(email) in etiquetas:
+        log("Aviso: se va a restaurar un respaldo INCOMPLETO de {}".format(email))
     sid = s.get("short_id") or s["id"][:8]
     fecha = _fecha_local(s.get("time", ""))
     etiqueta = fecha.strftime("%Y-%m-%d_%H%M") if fecha else sid
@@ -1015,7 +1130,30 @@ def actualizar_cron(cfg=None):
             int(m.group(2)), int(m.group(1)), BIN))
     else:
         lineas.append("# El respaldo programado está desactivado.")
-    escribir_texto(CRON_FILE, "\n".join(lineas) + "\n", 0o644)
+    texto = "\n".join(lineas) + "\n"
+    try:
+        anterior = CRON_FILE.read_text(encoding="utf-8")
+    except OSError:
+        anterior = None
+    escribir_texto(CRON_FILE, texto, 0o644)
+    if texto != anterior or not PROGRAMADO_DESDE_FILE.exists():
+        escribir_json(PROGRAMADO_DESDE_FILE, {"fecha": ahora_iso()})
+
+
+def programado_atrasado(cfg=None):
+    """Fecha desde la que no ha corrido ningun respaldo programado, si ya pasaron mas de
+    36 horas; "" si va bien. Usa el arranque de cron (no el ultimo respaldo general, que
+    tambien puede ser manual) y detecta cuando cron nunca ha corrido desde que se programo."""
+    cfg = cfg or leer_config()
+    if cfg.get("PROGRAMADO") != "1":
+        return ""
+    fechas = [_fecha_local((leer_json(PROGRAMADO_FILE) or {}).get("inicio", "")),
+              _fecha_local((leer_json(PROGRAMADO_DESDE_FILE) or {}).get("fecha", ""))]
+    fechas = [f for f in fechas if f]
+    if not fechas:
+        return ""
+    referencia = max(fechas)
+    return referencia.isoformat(timespec="seconds") if ahora() - referencia > dt.timedelta(hours=36) else ""
 
 
 def proxima_ejecucion(cfg=None):
@@ -1161,7 +1299,7 @@ def ejecutar_trabajo(jid):
             t["resultado"] = res
             t["estado"] = "error" if res["fallas"] else "ok"
             t["mensaje"] = "{} cuenta(s) respaldada(s){}{}".format(
-                res["cuentas"] - len(res["fallas"]),
+                res["ok"] + len(res["alertas"]),
                 ", {} con error".format(len(res["fallas"])) if res["fallas"] else "",
                 ", {} con alerta".format(len(res["alertas"])) if res["alertas"] else "")
         else:
@@ -1213,12 +1351,16 @@ def main(argv):
     try:
         if cmd == "respaldar":
             programado = "--programado" in args
+            if programado:
+                # Prueba de que cron sigue llamando al respaldo (ver programado_atrasado).
+                escribir_json(PROGRAMADO_FILE, {"inicio": ahora_iso()})
             cuentas = [a for a in args if not a.startswith("--")]
             res = ejecutar_respaldo(cuentas or None, programado=programado)
             return 1 if res["fallas"] else 0
         if cmd == "snapshots" and len(args) == 1:
             for s in snapshots(args[0]):
-                print("{}  {}  {}".format(s["short_id"], s["fecha"], fmt_bytes(s["tam"]) if s["tam"] else ""))
+                print("{}  {}  {}{}".format(s["short_id"], s["fecha"], fmt_bytes(s["tam"]) if s["tam"] else "",
+                                            "  INCOMPLETO" if s["incompleto"] else ""))
             return 0
         if cmd == "restaurar" and len(args) == 2:
             res = restaurar(args[0], args[1])

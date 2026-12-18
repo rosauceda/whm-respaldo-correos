@@ -232,7 +232,8 @@
           <label class="campo">Mensuales<input type="number" name="KEEP_MONTHLY" min="0" max="600"></label>
         </div>
         <p class="ayuda" style="margin-top:12px">Solo se sube lo nuevo en cada respaldo. Con 14 diarios, 8 semanales y 12 mensuales
-          puedes regresar hasta un año atrás. Los domingos el respaldo automático también libera espacio y verifica el repositorio.</p>
+          puedes regresar hasta un año atrás. Los domingos el respaldo automático también libera espacio y verifica el repositorio,
+          descargando al azar un 5&nbsp;% de los datos para comprobar que no estén dañados.</p>
       </fieldset>
 
       <fieldset>
@@ -360,7 +361,7 @@ function badge(resultado) {
 function confirmar(titulo, texto, boton) {
   const dlg = $("#dlg");
   $("#dlg-titulo").textContent = titulo;
-  $("#dlg-texto").replaceChildren(...(Array.isArray(texto) ? texto : [texto]));
+  $("#dlg-texto").replaceChildren(...(Array.isArray(texto) ? texto : [texto]).filter(Boolean));
   $("#dlg-si").textContent = boton || "Confirmar";
   if (typeof dlg.showModal !== "function") return Promise.resolve(window.confirm(titulo));
   return new Promise(res => {
@@ -433,8 +434,8 @@ function pintarAvisos(e) {
   if (!e.configurado) aviso("warn", "Falta configurar el almacenamiento S3 para empezar a respaldar.", "Configurar", () => irA("config"));
   else if (!e.repo_estado) aviso("warn", "Prueba la conexión con el S3 e inicializa el repositorio.", "Ir a configuración", () => irA("config"));
   else if (!e.repo_estado.inicializado) aviso(e.repo_estado.conecta ? "warn" : "err", e.repo_estado.mensaje, "Revisar", () => irA("config"));
-  if (e.configurado && e.programado && e.ultima && fecha(e.ultima.fin) && Date.now() - fecha(e.ultima.fin).getTime() > 36 * 3600 * 1000)
-    aviso("err", "El último respaldo general terminó " + hace(e.ultima.fin) + ". El respaldo programado no está corriendo.", "Ver registro", () => irA("registro"));
+  if (e.configurado && e.programado_atrasado)
+    aviso("err", "No ha corrido ningún respaldo programado desde el " + fmtFecha(e.programado_atrasado) + ". Revisa que el servicio cron esté funcionando.", "Ver registro", () => irA("registro"));
   if (e.configurado && !e.alerta_email) aviso("warn", "No hay correo de alertas: si un respaldo falla no te vas a enterar.", "Configurar", () => irA("config"));
   if (!e.password_guardada) aviso("info", "Guarda la contraseña del repositorio en un lugar seguro: sin ella los respaldos no se pueden recuperar.", "Ver contraseña", () => { irA("config"); setTimeout(() => $("#b-pass").focus(), 200); });
   (e.avisos || []).forEach(t => aviso("err", t));
@@ -446,7 +447,7 @@ async function cargarEstado() {
   pintarAvisos(e);
   const u = e.ultima;
   $("#c-ultima").textContent = u ? hace(u.fin) || fmtFecha(u.fin) : "Nunca";
-  $("#c-ultima-s").textContent = u ? fmtFecha(u.fin) + " · " + u.ok + " de " + u.cuentas + " OK" + (u.fallas.length ? " · " + u.fallas.length + " con error" : "") : "Todavía no corre el respaldo general";
+  $("#c-ultima-s").textContent = u ? fmtFecha(u.fin) + " · " + u.ok + " de " + u.cuentas + " OK" + ((u.alertas || []).length ? " · " + u.alertas.length + " con alerta" : "") + (u.fallas.length ? " · " + u.fallas.length + " con error" : "") : "Todavía no corre el respaldo general";
   $("#c-proxima").textContent = e.programado ? (hace(e.proxima) || "—") : "Desactivado";
   $("#c-proxima-s").textContent = e.programado ? "Todos los días a las " + e.hora : "Actívalo en Configuración";
   const sel = e.cuentas.filter(c => c.seleccionada).length;
@@ -527,7 +528,8 @@ async function cargarSnapshots() {
     tb.replaceChildren();
     $("#r-vacio").hidden = r.snapshots.length > 0;
     r.snapshots.forEach((s, i) => tb.append(h("tr", {},
-      h("td", {}, h("div", {}, fmtFecha(s.fecha_iso)), h("div", { class: "sub" }, (i === 0 ? "Más reciente · " : "") + hace(s.fecha_iso))),
+      h("td", {}, h("div", {}, fmtFecha(s.fecha_iso), s.incompleto ? [" ", h("span", { class: "badge b-alerta", title: "Faltaron archivos por leer al respaldar" }, "Incompleto")] : null),
+        h("div", { class: "sub" }, (i === 0 ? "Más reciente · " : "") + hace(s.fecha_iso))),
       h("td", { class: "ocultable" }, h("code", {}, s.short_id)),
       h("td", { class: "num ocultable" }, fmtBytes(s.tam)),
       h("td", { class: "acc" }, h("button", { class: "btn chico prim", onclick: () => restaurar(email, s) }, "Restaurar")))));
@@ -540,6 +542,7 @@ async function restaurar(email, s) {
   const ok = await confirmar("Restaurar respaldo", [
     h("p", {}, "Se va a restaurar el respaldo del ", h("strong", {}, fmtFecha(s.fecha_iso)), " de ", h("strong", {}, email), "."),
     h("p", {}, "Aparecerá en la carpeta ", h("code", {}, "Restaurado-" + etiqueta), " del buzón. No se borra ni se sobrescribe ningún correo actual."),
+    s.incompleto ? h("p", { class: "msg-fila warn" }, "Este respaldo está incompleto: al respaldarlo faltaron archivos por leer. Si buscas algo que no aparece, restaura también uno completo.") : null,
     h("p", { class: "sub" }, "Lo restaurado cuenta contra la cuota del buzón.")], "Restaurar");
   if (!ok) return;
   try {

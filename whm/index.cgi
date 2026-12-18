@@ -40,6 +40,9 @@ def a_estado(_q, _d):
     try:
         buzones = rc.listar_buzones()
         seleccion = rc.resolver_cuentas(buzones=buzones)
+        for d in rc.dominios_sin_buzones(buzones=buzones):
+            errores.append("El dominio {} está seleccionado, pero no se encontró ningún buzón: "
+                           "no se está respaldando.".format(d[1:]))
     except rc.ErrorRC as e:
         buzones, seleccion = {}, []
         errores.append(str(e))
@@ -61,6 +64,7 @@ def a_estado(_q, _d):
         "password_guardada": rc.PASS_GUARDADA_FLAG.exists(),
         "programado": cfg.get("PROGRAMADO") == "1",
         "alerta_email": bool(cfg.get("ALERTA_EMAIL")),
+        "programado_atrasado": rc.programado_atrasado(cfg),
         "hora": cfg.get("HORA_RESPALDO"),
         "proxima": rc.proxima_ejecucion(cfg),
         "ultima": rc.leer_json(rc.ULTIMA_FILE),
