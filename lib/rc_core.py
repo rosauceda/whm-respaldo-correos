@@ -39,6 +39,7 @@ JOBS_DIR = STATE_DIR / "trabajos"
 ULTIMA_FILE = STATE_DIR / "ultima_ejecucion.json"
 PROGRAMADO_FILE = STATE_DIR / "ultimo_programado.json"      # cuando arranco el ultimo respaldo de cron
 PROGRAMADO_DESDE_FILE = STATE_DIR / "programado_desde.json"  # cuando se programo el horario actual
+PENDIENTES_FILE = STATE_DIR / "etiquetas_pendientes.json"   # {id: etiqueta} de respaldos por confirmar
 REPO_FILE = STATE_DIR / "repositorio.json"
 PASS_GUARDADA_FLAG = STATE_DIR / "password_guardada"
 LOCK_FILE = STATE_DIR / "respaldo.lock"
@@ -588,9 +589,25 @@ def entorno_restic(cfg=None):
     return env
 
 
-def restic(args, cfg=None, timeout=None):
+_ACEPTA_RETRY_LOCK = []
+
+
+def _acepta_retry_lock():
+    """--retry-lock existe desde restic 0.16."""
+    if not _ACEPTA_RETRY_LOCK:
+        m = re.search(r"(\d+)\.(\d+)", version_restic())
+        _ACEPTA_RETRY_LOCK.append(bool(m) and (int(m.group(1)), int(m.group(2))) >= (0, 16))
+    return _ACEPTA_RETRY_LOCK[0]
+
+
+def restic(args, cfg=None, timeout=None, esperar=False):
+    """Corre restic. Con esperar=True (trabajos de fondo), si otra operacion tiene
+    bloqueado el repositorio (una restauracion, alguien viendo la lista de respaldos),
+    restic reintenta hasta 10 minutos en vez de fallar al instante. `tag`, `forget` y
+    `prune` necesitan el repositorio para ellos solos."""
+    extra = ["--retry-lock", "10m"] if esperar and _acepta_retry_lock() else []
     try:
-        return subprocess.run(["restic"] + list(args), env=entorno_restic(cfg),
+        return subprocess.run(["restic"] + extra + list(args), env=entorno_restic(cfg),
                               stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                               encoding="utf-8", errors="replace", timeout=timeout)
     except FileNotFoundError:
@@ -609,7 +626,9 @@ def version_restic():
 
 
 def _error_restic(r):
-    texto = recortar((r.stderr or "") + "\n" + (r.stdout or ""))
+    # Los errores van a stderr; stdout solo se usa si no hay nada ahi (el resumen del
+    # respaldo en stdout taparia el error al recortar).
+    texto = recortar((r.stderr or "").strip() or (r.stdout or ""))
     if "AccessDenied" in texto or "SignatureDoesNotMatch" in texto or "InvalidAccessKeyId" in texto:
         return "El S3 rechazó las llaves de acceso. Revisa Access Key, Secret Key y permisos del bucket. " + texto
     if "wrong password" in texto:
@@ -674,8 +693,9 @@ def snapshots(email):
     email = normalizar_email(email)
     cfg = leer_config()
     verificar_configurado(cfg)
-    # Dos --tag: los completos y los parciales de esta cuenta.
-    r = restic(["snapshots", "--json", "--tag", email, "--tag", etiqueta_incompleto(email)], cfg, timeout=180)
+    # Varios --tag: los completos, los parciales y los sin confirmar de esta cuenta.
+    r = restic(["snapshots", "--json", "--tag", email, "--tag", etiqueta_incompleto(email),
+                "--tag", etiqueta_pendiente(email)], cfg, timeout=180)
     if r.returncode != 0:
         raise ErrorRC(_error_restic(r))
     lista = []
@@ -689,6 +709,7 @@ def snapshots(email):
             "tam": resumen.get("total_bytes_processed"),
             "archivos": resumen.get("total_files_processed"),
             "incompleto": etiqueta_incompleto(email) in (s.get("tags") or []),
+            "sin_confirmar": etiqueta_pendiente(email) in (s.get("tags") or []),
         })
     lista.sort(key=lambda x: x["fecha_iso"], reverse=True)
     return lista
@@ -703,6 +724,20 @@ def archivo_estado(email):
 
 def leer_estado(email):
     return leer_json(archivo_estado(email))
+
+
+def estado_vigente(email, repo):
+    """El estado de la cuenta si se hizo en el repositorio actual. Si es de otro (se cambio
+    de bucket, incluso con un respaldo corriendo), solo se conserva el tamaño."""
+    est = leer_estado(email) or {}
+    if est.get("repositorio", repo) != repo:
+        return {"tam": est.get("tam"), "mensaje": "Se cambió el repositorio: todavía no hay respaldo en el nuevo."}
+    return est
+
+
+def ultima_vigente(repo):
+    u = leer_json(ULTIMA_FILE)
+    return u if u and u.get("repositorio", repo) == repo else None
 
 
 def estados_guardados():
@@ -767,57 +802,167 @@ def _lectura_incompleta(r):
     return []
 
 
+# Etiquetas de los respaldos en restic:
+#   pendiente:cuenta   recien creado, todavia sin revisar
+#   cuenta             completo: el unico que usan "restaurar latest" y la retencion
+#   incompleto:cuenta  parcial: se ve en la pantalla y se puede restaurar a proposito
+# Un respaldo solo pasa a "cuenta" despues de revisarlo. Si el cambio de etiqueta falla,
+# se queda como pendiente (nunca como completo) y se reintenta en el siguiente respaldo.
+def etiqueta_pendiente(email):
+    return "pendiente:" + email
+
+
 def etiqueta_incompleto(email):
     return "incompleto:" + email
 
 
-def _marcar_incompleto(email, cfg):
-    """Cambia la etiqueta del respaldo parcial que se acaba de guardar: deja de ser
-    "email" y pasa a ser "incompleto:email". Asi no lo elige "restaurar latest", no ocupa
-    el lugar de un respaldo completo en la retencion y en la pantalla se ve como incompleto.
-    Se conservan los ultimos 7 parciales: si el problema sigue, son lo mas reciente que hay."""
-    r = restic(["snapshots", "--json", "--tag", email, "--latest", "1"], cfg, timeout=180)
-    lista = json.loads(r.stdout or "[]") if r.returncode == 0 else []
-    if not lista:
-        return "No se pudo identificar el respaldo parcial para marcarlo: " + _error_restic(r)
-    ultimo = max(lista, key=lambda s: _fecha_local(s.get("time", "")) or ahora())
-    rt = restic(["tag", "--set", etiqueta_incompleto(email), ultimo["id"]], cfg, timeout=300)
-    if rt.returncode != 0:
-        return "No se pudo marcar el respaldo parcial: " + _error_restic(rt)
-    restic(["forget", "--tag", etiqueta_incompleto(email), "--keep-last", "7", "--quiet"], cfg)
-    return ""
+_SNAP_GUARDADO_RE = re.compile(r"^snapshot ([0-9a-f]{8,64}) saved", re.M)
+
+
+def _id_respaldo(r, email, cfg):
+    """El ID exacto del respaldo que se acaba de crear: restic lo escribe en
+    "snapshot XXXXXXXX saved", tambien con codigo 3. Si no aparece, el unico pendiente
+    de la cuenta (los anteriores se confirman al empezar cada respaldo). No usa fechas:
+    un reloj desfasado podria hacer que se marque otro respaldo."""
+    m = _SNAP_GUARDADO_RE.search(r.stdout or "")
+    if m:
+        return m.group(1)
+    rs = restic(["snapshots", "--json", "--tag", etiqueta_pendiente(email)], cfg, timeout=600, esperar=True)
+    lista = json.loads(rs.stdout or "[]") if rs.returncode == 0 else []
+    return lista[0]["id"] if len(lista) == 1 else ""
+
+
+def _registro_pendientes():
+    return leer_json(PENDIENTES_FILE, {}) or {}
+
+
+def _anotar_pendiente(sid, etiqueta):
+    """Guarda en el servidor que etiqueta le toca a un respaldo, antes de intentar
+    ponersela: si el cambio de etiqueta falla, el siguiente respaldo sabe cual era."""
+    reg = _registro_pendientes()
+    reg[sid] = etiqueta
+    escribir_json(PENDIENTES_FILE, reg)
+
+
+def _quitar_pendiente(sid):
+    reg = _registro_pendientes()
+    if reg.pop(sid, None) is not None:
+        escribir_json(PENDIENTES_FILE, reg)
+
+
+def _etiquetar(sid, etiqueta, cfg):
+    """Pone la etiqueta definitiva. Regresa "" o el error."""
+    try:
+        r = restic(["tag", "--set", etiqueta, sid], cfg, esperar=True)
+    except ErrorRC as e:
+        return str(e)
+    return "" if r.returncode == 0 else _error_restic(r)
+
+
+def _limpiar_incompletos(email, cfg):
+    """Conserva los ultimos 7 respaldos parciales de la cuenta: si el problema sigue,
+    son lo mas reciente que hay. Regresa "" o el error."""
+    r = restic(["forget", "--tag", etiqueta_incompleto(email), "--keep-last", "7", "--quiet"],
+               cfg, esperar=True)
+    return "" if r.returncode == 0 else _error_restic(r)
+
+
+def _confirmar_pendientes(cfg):
+    """Al empezar cada respaldo: termina de etiquetar los que quedaron como pendientes
+    (fallo el cambio de etiqueta o se corto el proceso). Si el servidor anoto cual les
+    tocaba, esa; si no, incompleto, porque no hay forma de saber si terminaron bien.
+    Regresa los errores."""
+    r = restic(["snapshots", "--json"], cfg, timeout=900, esperar=True)
+    if r.returncode != 0:
+        return ["No se pudieron revisar los respaldos sin confirmar: " + _error_restic(r)]
+    reg = _registro_pendientes()
+    vistos, errores = set(), []
+    for s in json.loads(r.stdout or "[]") or []:
+        pend = [t for t in (s.get("tags") or []) if t.startswith("pendiente:")]
+        email = pend[0][len("pendiente:"):] if pend else ""
+        if not email_valido(email):
+            continue
+        clave = next((k for k in reg if s.get("id", "").startswith(k)), None)
+        if clave:
+            vistos.add(clave)
+        etiqueta = reg.get(clave) or etiqueta_incompleto(email)
+        error = _etiquetar(s["id"], etiqueta, cfg)
+        if error:
+            errores.append("{} ({}): {}".format(email, s.get("short_id", s["id"][:8]), error))
+            continue
+        if clave:
+            _quitar_pendiente(clave)
+        log("Respaldo {} de {} confirmado como {}".format(s.get("short_id", ""), email, etiqueta))
+        if etiqueta == etiqueta_incompleto(email):
+            _limpiar_incompletos(email, cfg)
+    # Lo anotado que ya no esta como pendiente se etiqueto en un intento anterior.
+    sobrantes = [k for k in reg if k not in vistos]
+    if sobrantes:
+        reg = _registro_pendientes()
+        for k in sobrantes:
+            reg.pop(k, None)
+        escribir_json(PENDIENTES_FILE, reg)
+    return errores
 
 
 def respaldar_cuenta(email, cfg):
     email = normalizar_email(email)
+    repo = repositorio(cfg)
     anterior = leer_estado(email) or {}
     previo = int(anterior.get("tam") or 0)
-    estado = {"email": email, "fecha": ahora_iso(), "ultimo_ok": anterior.get("ultimo_ok", ""),
+    # El estado guarda en que repositorio se hizo: si se cambia de bucket mientras corre
+    # un respaldo, lo que escriba despues no se confunde con el repositorio nuevo.
+    mismo_repo = anterior.get("repositorio", repo) == repo
+    estado = {"email": email, "repositorio": repo, "fecha": ahora_iso(),
+              "ultimo_ok": anterior.get("ultimo_ok", "") if mismo_repo else "",
               "tam": previo, "tam_previo": previo, "resultado": "ERROR", "mensaje": ""}
     try:
         usuario, ruta = ruta_buzon(email)
         verificar_carpeta_buzon(usuario, ruta)
         tam = tamano(ruta)
-        r = restic(["backup", str(ruta), "--tag", email, "--quiet"], cfg)
-        mensajes = []
+        # Sin --quiet: restic escribe "snapshot XXXXXXXX saved" con el ID exacto.
+        r = restic(["backup", str(ruta), "--tag", etiqueta_pendiente(email)], cfg, esperar=True)
+        mensajes, no_leidos = [], []
         if r.returncode == 3:
             no_leidos = _lectura_incompleta(r)
-            if no_leidos:
-                # No se marca OK ni se aplica la retencion, y el respaldo parcial se marca
-                # aparte para que no desplace ni se confunda con los completos.
-                problema = _marcar_incompleto(email, cfg)
-                raise ErrorRC("Respaldo incompleto: se guardó un respaldo parcial (marcado como "
-                              "incompleto) y no se aplicó la retención. {}{}".format(
-                                  recortar("\n".join(no_leidos), 400),
-                                  " " + problema if problema else ""))
-            mensajes.append("Algunos correos se movieron o borraron mientras se respaldaba (normal si estaba llegando correo).")
+            if not no_leidos:
+                mensajes.append("Algunos correos se movieron o borraron mientras se respaldaba (normal si estaba llegando correo).")
         elif r.returncode != 0:
             raise ErrorRC(_error_restic(r))
 
-        estado.update({"tam": tam, "resultado": "OK", "ultimo_ok": ahora_iso()})
+        sid = _id_respaldo(r, email, cfg)
+        if not sid:
+            raise ErrorRC("No se pudo identificar el respaldo recién creado. Quedó sin confirmar: no se "
+                          "usará como completo y se revisará al empezar el próximo respaldo.")
+        destino = etiqueta_incompleto(email) if no_leidos else email
+        _anotar_pendiente(sid, destino)
+        error_tag = _etiquetar(sid, destino, cfg)
+        if not error_tag:
+            _quitar_pendiente(sid)
+
+        if no_leidos:
+            # No se marca OK ni se aplica la retencion: un parcial no debe desplazar a los completos.
+            if error_tag:
+                extra = (" Quedó sin confirmar (no se usará como completo); se volverá a intentar "
+                         "marcarlo como incompleto: " + error_tag)
+            else:
+                limpieza = _limpiar_incompletos(email, cfg)
+                extra = " No se pudieron borrar los parciales viejos: " + limpieza if limpieza else ""
+            raise ErrorRC("Respaldo incompleto: se guardó un respaldo parcial y no se aplicó la "
+                          "retención. {}{}".format(recortar("\n".join(no_leidos), 400), extra))
+
+        estado["tam"] = tam
+        if error_tag:
+            estado.update({"resultado": "ALERTA", "sin_confirmar": error_tag})
+            mensajes.append("El respaldo se guardó, pero no se pudo confirmar como completo: mientras "
+                            "tanto 'latest' usa el anterior. Se reintentará al empezar el próximo respaldo. "
+                            + error_tag)
+        else:
+            estado.update({"resultado": "OK", "ultimo_ok": ahora_iso()})
         umbral = int(cfg.get("UMBRAL_CAIDA") or 50)
         minimo = int(cfg.get("MIN_ALERTA_MB") or 0) * 1024 * 1024
-        if previo > minimo and tam < previo * (100 - umbral) / 100.0:
+        redujo = previo > minimo and tam < previo * (100 - umbral) / 100.0
+        if redujo:
             estado["resultado"] = "ALERTA"
             mensajes.insert(0, "El buzón bajó de {} a {} desde el respaldo anterior.".format(
                 fmt_bytes(previo), fmt_bytes(tam)))
@@ -827,13 +972,13 @@ def respaldar_cuenta(email, cfg):
                           "WHM > Plugins > Respaldo de Correo > Restaurar.".format(
                               email, fmt_bytes(previo), fmt_bytes(tam)))
 
-        if estado["resultado"] == "ALERTA":
+        if redujo:
             # Si el buzon se redujo de golpe no se borra ningun respaldo anterior en esta corrida.
             mensajes.append("No se aplicó la retención en esta corrida para conservar todos los respaldos anteriores.")
-        else:
+        elif estado["resultado"] == "OK":
             rf = restic(["forget", "--tag", email, "--quiet",
                          "--keep-daily", cfg["KEEP_DAILY"], "--keep-weekly", cfg["KEEP_WEEKLY"],
-                         "--keep-monthly", cfg["KEEP_MONTHLY"]], cfg)
+                         "--keep-monthly", cfg["KEEP_MONTHLY"]], cfg, esperar=True)
             if rf.returncode != 0:
                 estado["resultado"] = "ALERTA"
                 estado["retencion_error"] = _error_restic(rf)
@@ -897,6 +1042,9 @@ def ejecutar_respaldo(cuentas=None, programado=False):
     todas = not cuentas
     with Candado():
         restic(["unlock", "--quiet"], cfg, timeout=120)
+        errores_conf = _confirmar_pendientes(cfg)
+        for e in errores_conf:
+            log("ERROR no se pudo confirmar un respaldo anterior: " + e)
         sin_buzones = []
         if todas:
             entradas, buzones = leer_cuentas_cfg(), listar_buzones()
@@ -924,11 +1072,11 @@ def ejecutar_respaldo(cuentas=None, programado=False):
             log("Mantenimiento semanal: prune y check del repositorio (leyendo el {} de los datos)".format(
                 MUESTRA_CHECK))
             for paso in (["prune", "--quiet"], ["check", "--quiet", "--read-data-subset=" + MUESTRA_CHECK]):
-                r = restic(paso, cfg)
+                r = restic(paso, cfg, esperar=True)
                 if r.returncode != 0 and paso[0] == "check" and _opcion_no_soportada(r):
                     log("AVISO esta versión de restic no acepta --read-data-subset={}; se verificó el "
                         "repositorio sin leer los datos. Actualiza restic.".format(MUESTRA_CHECK))
-                    r = restic(["check", "--quiet"], cfg)
+                    r = restic(["check", "--quiet"], cfg, esperar=True)
                 if r.returncode != 0:
                     fallas.append("(mantenimiento: {})".format(paso[0]))
                     errores_mant.append("- restic {}: {}".format(paso[0], _error_restic(r)))
@@ -937,7 +1085,9 @@ def ejecutar_respaldo(cuentas=None, programado=False):
 
         con_error = [r for r in resultados if r["resultado"] == "ERROR"]
         sin_retencion = [r for r in resultados if r.get("retencion_error")]
-        if con_error or errores_mant or sin_retencion or sin_buzones:
+        sin_confirmar = ["{}: {}".format(r["email"], r["sin_confirmar"]) for r in resultados if r.get("sin_confirmar")]
+        sin_confirmar += errores_conf
+        if con_error or errores_mant or sin_retencion or sin_buzones or sin_confirmar:
             partes, asunto = [], []
             if con_error:
                 asunto.append("fallaron {} respaldo(s)".format(len(con_error)))
@@ -957,6 +1107,11 @@ def ejecutar_respaldo(cuentas=None, programado=False):
                 partes.append("Se respaldaron, pero no se pudieron borrar los respaldos vencidos "
                               "(el repositorio va a seguir creciendo):\n\n" + "\n".join(
                                   "- {}: {}".format(r["email"], r["retencion_error"]) for r in sin_retencion))
+            if sin_confirmar:
+                asunto.append("{} respaldo(s) sin confirmar".format(len(sin_confirmar)))
+                partes.append("Estos respaldos se guardaron, pero no se pudo cambiar su etiqueta para "
+                              "confirmarlos. Mientras tanto no se usan como completos; se reintentará "
+                              "al empezar el próximo respaldo:\n\n" + "\n".join("- " + x for x in sin_confirmar))
             asunto = ", ".join(asunto)
             enviar_alerta(cfg, asunto[0].upper() + asunto[1:],
                           "\n\n".join(partes) + "\n\nRevisa el registro en "
@@ -965,7 +1120,7 @@ def ejecutar_respaldo(cuentas=None, programado=False):
         if todas:
             escribir_json(ULTIMA_FILE, {
                 "inicio": inicio, "fin": ahora_iso(), "programado": programado,
-                "cuentas": len(lista), "ok": ok,
+                "repositorio": repositorio(cfg), "cuentas": len(lista), "ok": ok,
                 "fallas": fallas, "alertas": alertas, "mantenimiento": mantenimiento,
             })
         log("Fin de respaldo: {} cuenta(s), {} OK, {} con alerta, {} con error".format(
@@ -1059,10 +1214,12 @@ def restaurar(email, snap):
     # --latest 1 da uno por cada ruta (si la cuenta cambio de usuario de cPanel): el mas nuevo.
     s = max(lista, key=lambda x: _fecha_local(x.get("time", "")) or ahora())
     etiquetas = s.get("tags") or []
-    if email not in etiquetas and etiqueta_incompleto(email) not in etiquetas:
+    propias = (email, etiqueta_incompleto(email), etiqueta_pendiente(email))
+    if not any(t in etiquetas for t in propias):
         raise ErrorRC("Ese respaldo no pertenece a {}".format(email))
-    if etiqueta_incompleto(email) in etiquetas:
-        log("Aviso: se va a restaurar un respaldo INCOMPLETO de {}".format(email))
+    if email not in etiquetas:
+        log("Aviso: se va a restaurar un respaldo {} de {}".format(
+            "INCOMPLETO" if etiqueta_incompleto(email) in etiquetas else "SIN CONFIRMAR", email))
     sid = s.get("short_id") or s["id"][:8]
     fecha = _fecha_local(s.get("time", ""))
     etiqueta = fecha.strftime("%Y-%m-%d_%H%M") if fecha else sid
@@ -1073,7 +1230,7 @@ def restaurar(email, snap):
     log("Restaurando {} snapshot {} ({}) en la carpeta {}".format(email, sid, etiqueta, carpeta))
     try:
         tmp = _carpeta_temporal_restauracion(home_de(usuario))
-        rr = restic(["restore", s["id"], "--target", str(tmp)], cfg)
+        rr = restic(["restore", s["id"], "--target", str(tmp)], cfg, esperar=True)
         if rr.returncode != 0:
             raise ErrorRC("No se pudo descargar el respaldo: " + _error_restic(rr))
         origen = tmp / ruta_snap.lstrip("/")
@@ -1360,7 +1517,8 @@ def main(argv):
         if cmd == "snapshots" and len(args) == 1:
             for s in snapshots(args[0]):
                 print("{}  {}  {}{}".format(s["short_id"], s["fecha"], fmt_bytes(s["tam"]) if s["tam"] else "",
-                                            "  INCOMPLETO" if s["incompleto"] else ""))
+                                            "  INCOMPLETO" if s["incompleto"] else
+                                            "  SIN CONFIRMAR" if s["sin_confirmar"] else ""))
             return 0
         if cmd == "restaurar" and len(args) == 2:
             res = restaurar(args[0], args[1])

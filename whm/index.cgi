@@ -46,9 +46,10 @@ def a_estado(_q, _d):
     except rc.ErrorRC as e:
         buzones, seleccion = {}, []
         errores.append(str(e))
+    repo = rc.repositorio(cfg)
     filas = []
     for email in sorted(set(seleccion) | set(rc.estados_guardados())):
-        est = rc.leer_estado(email) or {}
+        est = rc.estado_vigente(email, repo)
         filas.append({
             "email": email, "seleccionada": email in seleccion,
             "resultado": est.get("resultado", ""), "fecha": est.get("fecha", ""),
@@ -67,7 +68,7 @@ def a_estado(_q, _d):
         "programado_atrasado": rc.programado_atrasado(cfg),
         "hora": cfg.get("HORA_RESPALDO"),
         "proxima": rc.proxima_ejecucion(cfg),
-        "ultima": rc.leer_json(rc.ULTIMA_FILE),
+        "ultima": rc.ultima_vigente(repo),
         "cuentas": filas,
         "total_buzones": sum(len(v) for v in buzones.values()),
         "trabajos_activos": rc.trabajos_activos(),

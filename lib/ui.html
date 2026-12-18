@@ -528,7 +528,9 @@ async function cargarSnapshots() {
     tb.replaceChildren();
     $("#r-vacio").hidden = r.snapshots.length > 0;
     r.snapshots.forEach((s, i) => tb.append(h("tr", {},
-      h("td", {}, h("div", {}, fmtFecha(s.fecha_iso), s.incompleto ? [" ", h("span", { class: "badge b-alerta", title: "Faltaron archivos por leer al respaldar" }, "Incompleto")] : null),
+      h("td", {}, h("div", {}, fmtFecha(s.fecha_iso),
+          s.incompleto ? [" ", h("span", { class: "badge b-alerta", title: "Faltaron archivos por leer al respaldar" }, "Incompleto")]
+          : s.sin_confirmar ? [" ", h("span", { class: "badge b-gris", title: "Todavía no se confirma si está completo; se revisa en el próximo respaldo" }, "Sin confirmar")] : null),
         h("div", { class: "sub" }, (i === 0 ? "Más reciente · " : "") + hace(s.fecha_iso))),
       h("td", { class: "ocultable" }, h("code", {}, s.short_id)),
       h("td", { class: "num ocultable" }, fmtBytes(s.tam)),
@@ -542,7 +544,8 @@ async function restaurar(email, s) {
   const ok = await confirmar("Restaurar respaldo", [
     h("p", {}, "Se va a restaurar el respaldo del ", h("strong", {}, fmtFecha(s.fecha_iso)), " de ", h("strong", {}, email), "."),
     h("p", {}, "Aparecerá en la carpeta ", h("code", {}, "Restaurado-" + etiqueta), " del buzón. No se borra ni se sobrescribe ningún correo actual."),
-    s.incompleto ? h("p", { class: "msg-fila warn" }, "Este respaldo está incompleto: al respaldarlo faltaron archivos por leer. Si buscas algo que no aparece, restaura también uno completo.") : null,
+    s.incompleto ? h("p", { class: "msg-fila warn" }, "Este respaldo está incompleto: al respaldarlo faltaron archivos por leer. Si buscas algo que no aparece, restaura también uno completo.")
+    : s.sin_confirmar ? h("p", { class: "msg-fila warn" }, "Este respaldo todavía no se confirma como completo. Si buscas algo que no aparece, restaura también uno completo.") : null,
     h("p", { class: "sub" }, "Lo restaurado cuenta contra la cuota del buzón.")], "Restaurar");
   if (!ok) return;
   try {
