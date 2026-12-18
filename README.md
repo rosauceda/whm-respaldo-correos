@@ -24,8 +24,11 @@ En el servidor, como root:
 ```bash
 git clone https://github.com/rosauceda/whm-respaldo-correos.git
 cd whm-respaldo-correos
+git checkout "$(git describe --tags --abbrev=0)"   # la última versión publicada
 bash install.sh
 ```
+
+Cada versión se publica como un tag firmado (en GitHub aparece como *Verified*). Instala siempre desde un tag y no desde lo último de `main`.
 
 Después, en **WHM → Plugins → Respaldo de Correo → Configuración**:
 
@@ -35,7 +38,15 @@ Después, en **WHM → Plugins → Respaldo de Correo → Configuración**:
 4. Elige las cuentas a respaldar. "Todas" en un dominio incluye también las cuentas que se creen después.
 5. Revisa la hora, la retención y el correo de alertas, y guarda.
 
-Para actualizar a una versión nueva, haz `git pull` en esa carpeta y vuelve a correr `bash install.sh`. Se conservan la configuración, la contraseña y el historial.
+Para actualizar a una versión nueva, en esa carpeta:
+
+```bash
+git fetch --tags origin
+git checkout "$(git describe --tags --abbrev=0 origin/main)"
+bash install.sh
+```
+
+Se conservan la configuración, la contraseña y el historial.
 
 Si antes usabas los scripts manuales (`/root/.config/respaldo-correo`), el instalador importa su configuración y su contraseña. Quita la línea de `respaldo_buzon.sh` de `crontab -e` para no respaldar dos veces.
 
@@ -94,7 +105,7 @@ Desinstalar nunca borra los respaldos que están en el S3.
 python3 -m unittest discover -s tests -v
 ```
 
-No necesitan root, restic, cPanel ni S3: restic se simula con un repositorio en memoria y las rutas del sistema se cambian por una carpeta temporal. Cubren el manejo de enlaces simbólicos, la revisión de que todo lo respaldado y lo restaurado sea del dueño del buzón, la clasificación de respaldos incompletos, la confirmación de los pendientes (incluida la migración desde la 1.0.4), las alertas por correo, la restauración y la configuración (incluido el uso de HTTP).
+No necesitan root, restic, cPanel ni S3: restic se simula con un repositorio en memoria y las rutas del sistema se cambian por una carpeta temporal. Cubren el manejo de enlaces simbólicos, la revisión de que todo lo respaldado y lo restaurado sea del dueño del buzón, la clasificación de respaldos incompletos, la confirmación de los pendientes (incluida la migración desde la 1.0.4), las alertas por correo, la restauración y la configuración (incluido el uso de HTTP). Corren en GitHub Actions con Python 3.6, 3.9 y 3.12 en cada cambio.
 
 ## Licencia
 
