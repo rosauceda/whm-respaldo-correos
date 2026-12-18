@@ -3,6 +3,7 @@
 # Sirve la pantalla del plugin y una API JSON que usa esa pantalla.
 import json
 import os
+import subprocess
 import sys
 from urllib.parse import parse_qs, urlparse
 
@@ -10,6 +11,9 @@ sys.path.insert(0, "/usr/local/respaldo-correo/lib")
 import rc_core as rc  # noqa: E402
 
 UI_FILE = "/usr/local/respaldo-correo/lib/ui.html"
+PERL_CPANEL = "/usr/local/cpanel/3rdparty/bin/perl"
+MARCO = "/usr/local/respaldo-correo/lib/marco_whm.pl"
+INICIO_APP, FIN_APP = "<!--RC-APP-->", "<!--/RC-APP-->"
 
 
 def salida(cuerpo, tipo="application/json; charset=utf-8", estado=None, extra=()):
@@ -23,6 +27,24 @@ def salida(cuerpo, tipo="application/json; charset=utf-8", estado=None, extra=()
     datos = cuerpo if isinstance(cuerpo, bytes) else cuerpo.encode("utf-8")
     sys.stdout.buffer.write(("\r\n".join(cabeceras) + "\r\n\r\n").encode("ascii") + datos)
     sys.stdout.buffer.flush()
+
+
+def pagina(html):
+    """La pantalla dentro del marco de WHM (encabezado y menu lateral). Si la plantilla de
+    WHM no esta o falla, la pantalla sola: el plugin nunca se queda sin mostrarse."""
+    if INICIO_APP in html and FIN_APP in html and os.path.exists(PERL_CPANEL):
+        app = html.split(INICIO_APP, 1)[1].split(FIN_APP, 1)[0].replace("{{MARCO}}", "whm")
+        try:
+            r = subprocess.run([PERL_CPANEL, MARCO], input=app.encode("utf-8"),
+                               stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=30)
+            # Se decide por la salida: la pagina de WHM completa con la pantalla adentro.
+            if b'id="rc-app"' in r.stdout and b"</html>" in r.stdout.lower():
+                return r.stdout
+            rc.log("AVISO no se pudo mostrar el plugin dentro del marco de WHM (código {}): {}".format(
+                r.returncode, rc.recortar(r.stderr.decode("utf-8", "replace"), 300)))
+        except (OSError, subprocess.TimeoutExpired) as e:
+            rc.log("AVISO no se pudo mostrar el plugin dentro del marco de WHM: {}".format(e))
+    return html.replace("{{MARCO}}", "solo")
 
 
 def json_resp(obj, estado=None):
@@ -185,7 +207,7 @@ def main():
                 html = f.read().replace("{{VERSION}}", rc.VERSION)
         except OSError:
             return error("Falta la interfaz ({})".format(UI_FILE), "500 Internal Server Error")
-        return salida(html, "text/html; charset=utf-8")
+        return salida(pagina(html), "text/html; charset=utf-8")
 
     datos = {}
     if accion in POST:

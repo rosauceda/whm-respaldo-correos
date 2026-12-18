@@ -4,18 +4,32 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Respaldo de Correo</title>
+<style>body { margin: 0; background: #f4f6f9; }</style>
+</head>
+<body>
+<!--RC-APP-->
+<!-- La pantalla del plugin. index.cgi pone esta parte dentro del marco de WHM (encabezado
+     y menu lateral); si no puede, muestra este archivo completo. Va en un Shadow DOM: sus
+     estilos no tocan los de WHM y los de WHM no la deforman. -->
+<div id="rc-app" data-marco="{{MARCO}}"></div>
+<template id="rc-ui">
 <style>
-  :root {
+  :host {
     --azul: #1f5fbf; --azul-osc: #174a96; --azul-claro: #eaf1fc;
     --texto: #1d2733; --suave: #5b6775; --borde: #d9dee5; --fondo: #f4f6f9; --blanco: #fff;
     --ok: #1d7a46; --ok-f: #e3f4ea; --alerta: #9a5b00; --alerta-f: #fff3dc;
     --error: #b42318; --error-f: #fdeceb; --gris-f: #eef0f3;
     --radio: 8px;
+    display: block; text-align: left; color: var(--texto);
+    font: 14px/1.5 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
   }
+  /* Dentro de WHM: sin barra propia ni enlace de regreso (WHM ya tiene su menu) y con su letra. */
+  :host([data-marco="whm"]) { --fondo: #fff; font-family: inherit; }
+  :host([data-marco="whm"]) .volver { display: none; }
+  :host([data-marco="whm"]) header.top { background: none; border: 0; padding: 4px 0 6px; }
+  :host([data-marco="whm"]) .envoltura { max-width: 1200px; margin: 0; padding: 6px 0 40px; }
   * { box-sizing: border-box; }
   [hidden] { display: none !important; }
-  body { margin: 0; font: 14px/1.5 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
-         color: var(--texto); background: var(--fondo); }
   a { color: var(--azul); }
   code { font: 12.5px/1.4 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; background: var(--gris-f);
          padding: 1px 5px; border-radius: 4px; word-break: break-all; }
@@ -42,7 +56,7 @@
   .card { background: var(--blanco); border: 1px solid var(--borde); border-radius: var(--radio); padding: 14px 16px; }
   .card .k { font-size: 12px; text-transform: uppercase; letter-spacing: .04em; color: var(--suave); font-weight: 600; }
   .card .v { font-size: 18px; font-weight: 650; margin-top: 4px; }
-  .card .s { font-size: 12.5px; color: var(--suave); margin-top: 2px; word-break: break-all; }
+  .card .s { font-size: 12.5px; color: var(--suave); margin-top: 2px; overflow-wrap: anywhere; }
   .barra { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin: 6px 0 10px; flex-wrap: wrap; }
   .panel { background: var(--blanco); border: 1px solid var(--borde); border-radius: var(--radio); overflow: auto; }
   table.tabla { width: 100%; border-collapse: collapse; }
@@ -80,7 +94,7 @@
   label.campo { display: grid; gap: 4px; font-weight: 550; font-size: 13px; }
   label.campo .nota { font-weight: 400; color: var(--suave); font-size: 12.5px; }
   input[type=text], input[type=password], input[type=email], input[type=number], input[type=time], select {
-    font: inherit; border: 1px solid #c5ccd5; border-radius: 6px; padding: 7px 10px; background: #fff; color: var(--texto); min-width: 0; }
+    font: inherit; font-weight: 400; border: 1px solid #c5ccd5; border-radius: 6px; padding: 7px 10px; background: #fff; color: var(--texto); min-width: 0; }
   select { min-width: 280px; }
   form fieldset { background: var(--blanco); border: 1px solid var(--borde); border-radius: var(--radio);
                   padding: 16px 18px 18px; margin: 0 0 14px; }
@@ -103,7 +117,7 @@
   .cuentas-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(220px, 1fr)); gap: 6px 14px; padding: 10px 12px; }
   .cuentas-grid label { font-weight: 400; word-break: break-all; }
   .cuentas-grid label.off { color: var(--suave); }
-  .guardar { position: sticky; bottom: 0; background: linear-gradient(transparent, var(--fondo) 30%); padding: 16px 0 6px;
+  .guardar { position: sticky; bottom: 0; z-index: 5; background: linear-gradient(transparent, var(--fondo) 30%); padding: 16px 0 6px;
              display: flex; gap: 12px; align-items: center; }
   pre.log { background: #111827; color: #d6dde6; border-radius: var(--radio); padding: 14px; max-height: 460px; overflow: auto;
             font: 12px/1.5 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; white-space: pre-wrap; word-break: break-word; margin: 0; }
@@ -113,7 +127,7 @@
   dialog::backdrop { background: rgba(15,23,42,.45); }
   .dlg-cuerpo { padding: 20px 22px 8px; } .dlg-cuerpo h3 { margin: 0 0 8px; font-size: 17px; }
   .dlg-pie { display: flex; justify-content: flex-end; gap: 10px; padding: 14px 22px 18px; }
-  #toast { position: fixed; right: 20px; bottom: 20px; display: grid; gap: 8px; z-index: 50; max-width: 420px; }
+  #toast { position: fixed; right: 20px; bottom: 20px; display: grid; gap: 8px; z-index: 10000; max-width: 420px; }
   .toast { background: #1d2733; color: #fff; padding: 11px 14px; border-radius: 8px; box-shadow: 0 8px 24px rgba(0,0,0,.2); font-size: 13.5px; }
   .toast.err { background: var(--error); } .toast.ok { background: var(--ok); }
   .clic { cursor: pointer; } .clic:hover td { background: #f8fafd; }
@@ -123,8 +137,6 @@
     .grid3 { grid-template-columns: 1fr; }
   }
 </style>
-</head>
-<body>
 <header class="top">
   <a class="volver" href="../../">&larr; WHM</a>
   <div class="titulo">
@@ -286,11 +298,17 @@
   <div class="dlg-pie"><button class="btn" id="dlg-no">Cancelar</button><button class="btn prim" id="dlg-si">Confirmar</button></div>
 </dialog>
 <div id="toast" aria-live="polite"></div>
+</template>
 
 <script>
+(function () {
 "use strict";
-const $ = (s, r = document) => r.querySelector(s);
-const $$ = (s, r = document) => Array.from(r.querySelectorAll(s));
+// Todo dentro de esta funcion: en WHM, un "$" global pisaria el de jQuery.
+const host = document.getElementById("rc-app");
+const RAIZ = host.attachShadow ? host.attachShadow({ mode: "open" }) : host;
+RAIZ.append(document.getElementById("rc-ui").content.cloneNode(true));
+const $ = (s, r = RAIZ) => r.querySelector(s);
+const $$ = (s, r = RAIZ) => Array.from(r.querySelectorAll(s));
 
 function h(tag, attrs, ...hijos) {
   const e = document.createElement(tag);
@@ -381,7 +399,7 @@ function irA(tab) {
   if (cargadores[tab]) cargadores[tab]();
 }
 $$("nav.tabs button").forEach(b => b.addEventListener("click", () => irA(b.dataset.tab)));
-document.addEventListener("click", e => {
+RAIZ.addEventListener("click", e => {
   const a = e.target.closest("[data-ir]");
   if (a) { e.preventDefault(); irA(a.dataset.ir); }
 });
@@ -746,6 +764,8 @@ $("#b-refrescar-log").addEventListener("click", cargarRegistro);
 
 cargarEstado();
 setInterval(() => { if (!$("#t-estado").hidden && !document.hidden) cargarEstado(); }, 60000);
+})();
 </script>
+<!--/RC-APP-->
 </body>
 </html>

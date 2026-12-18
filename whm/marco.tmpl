@@ -1,0 +1,14 @@
+[%#
+  Respaldo de Correo: marco de WHM (encabezado y menu lateral) para la pantalla del plugin.
+  La pantalla trae su propio titulo, por eso se omite el encabezado de WHM.
+-%]
+[%
+USE Whostmgr;
+WRAPPER 'master_templates/master.tmpl'
+    header = 'Respaldo de Correo',
+    skipsupport = 1,
+    skipheader = 1,
+    theme = "bootstrap";
+%]
+[% respaldo_correo_app %]
+[% END %]

@@ -741,5 +741,55 @@ class TestEnvolturas(Base):
         self.assertIn("relay denied", self.log())
 
 
+# =============================================================================
+class TestPantallaWHM(Base):
+    """index.cgi pone la pantalla dentro del marco de WHM o, si no puede, la muestra sola."""
+
+    def setUp(self):
+        super().setUp()
+        from importlib.machinery import SourceFileLoader
+        from importlib.util import module_from_spec, spec_from_loader
+        raiz = Path(__file__).resolve().parent.parent
+        cargador = SourceFileLoader("index_cgi", str(raiz / "whm/index.cgi"))
+        self.cgi = module_from_spec(spec_from_loader("index_cgi", cargador))
+        cargador.exec_module(self.cgi)
+        self.html = (raiz / "lib/ui.html").read_text(encoding="utf-8")
+        self.perl = self.tmp / "perl"
+
+    def perl_falso(self, programa):
+        """Un "perl" de cPanel falso: un script de Python que hace de plantilla de WHM."""
+        self.perl.write_text("#!{}\n{}".format(sys.executable, programa))
+        self.perl.chmod(0o755)
+        self.parchar("PERL_CPANEL", str(self.perl), self.cgi)
+        self.parchar("MARCO", "-", self.cgi)
+
+    def test_dentro_del_marco_de_whm(self):
+        self.perl_falso("import sys\nsys.stdout.write('<html><nav>WHM</nav>' + sys.stdin.read() + '</html>')")
+        salida = self.cgi.pagina(self.html).decode("utf-8")
+        self.assertTrue(salida.startswith("<html><nav>WHM</nav>"))
+        self.assertIn('data-marco="whm"', salida)
+        self.assertNotIn("<!DOCTYPE", salida)
+        self.assertIn("<script>", salida)
+
+    def test_si_la_plantilla_falla_se_muestra_sola(self):
+        self.perl_falso("import sys\nsys.stderr.write('Template error')\nsys.exit(1)")
+        salida = self.cgi.pagina(self.html)
+        self.assertTrue(salida.startswith("<!DOCTYPE html>"))
+        self.assertIn('data-marco="solo"', salida)
+        self.assertIn("Template error", self.log())
+
+    def test_sin_cpanel_se_muestra_sola(self):
+        self.parchar("PERL_CPANEL", str(self.tmp / "no-existe"), self.cgi)
+        self.assertIn('data-marco="solo"', self.cgi.pagina(self.html))
+
+    def test_la_pantalla_no_deja_nada_global_en_la_pagina_de_whm(self):
+        app = self.html.split(self.cgi.INICIO_APP, 1)[1].split(self.cgi.FIN_APP, 1)[0]
+        script = app.split("<script>", 1)[1].split("</script>", 1)[0].strip()
+        self.assertTrue(script.startswith("(function () {") and script.endswith("})();"))
+        estilos = app.split("</template>", 1)[0]
+        self.assertNotIn(":root", estilos)
+        self.assertNotIn("body {", estilos)
+
+
 if __name__ == "__main__":
     unittest.main()
