@@ -201,15 +201,17 @@ Si antes usabas los scripts manuales (`/root/.config/respaldo-correo`), el insta
 ### Línea de comandos
 
 ```bash
-respaldo-correo respaldar                              # respalda las cuentas configuradas
-respaldo-correo respaldar usuario@midominio.com        # respalda una cuenta
-respaldo-correo snapshots usuario@midominio.com        # lista sus respaldos
-respaldo-correo restaurar usuario@midominio.com latest # restaura el más reciente
-respaldo-correo restaurar usuario@midominio.com 3fa91c27   # o uno por su ID
-respaldo-correo cuentas                                # buzones del servidor y cuáles se respaldan
-respaldo-correo probar                                 # prueba la conexión con el S3
+respaldo-correo respaldar                        # todas las cuentas configuradas
+respaldo-correo respaldar ventas@midominio.com   # una sola cuenta
+respaldo-correo snapshots ventas@midominio.com   # lista sus respaldos
+respaldo-correo restaurar ventas@midominio.com latest
+respaldo-correo restaurar ventas@midominio.com 3fa91c27
+respaldo-correo cuentas                          # buzones y cuáles se respaldan
+respaldo-correo probar                           # prueba la conexión con el S3
 respaldo-correo --help
 ```
+
+`restaurar` acepta `latest` (el respaldo completo más reciente) o el ID que muestra `snapshots`.
 
 ## Restaurar un buzón
 
@@ -333,11 +335,11 @@ Lo más común es que el buzón bajó mucho de tamaño desde el respaldo anterio
 ## Desinstalar
 
 ```bash
-bash /usr/local/respaldo-correo/uninstall.sh            # conserva configuración y contraseña
-bash /usr/local/respaldo-correo/uninstall.sh --purgar   # borra todo (deja una copia de la contraseña en /root)
+bash /usr/local/respaldo-correo/uninstall.sh           # conserva configuración y contraseña
+bash /usr/local/respaldo-correo/uninstall.sh --purgar  # borra todo
 ```
 
-Desinstalar **nunca** borra los respaldos que están en el S3.
+Con `--purgar` queda una copia de la contraseña en `/root`. Desinstalar **nunca** borra los respaldos que están en el S3.
 
 ## Desarrollo y pruebas
 
