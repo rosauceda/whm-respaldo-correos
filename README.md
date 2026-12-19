@@ -1,21 +1,142 @@
-# Respaldo de Correo para WHM
+<div align="center">
 
-Plugin de WHM que respalda buzones de correo de cPanel en un almacenamiento S3 (Amazon S3, MinIO u otro compatible), y los restaura desde la misma pantalla. Funciona con **restic**.
+<img src="docs/img/logo.svg" width="88" alt="">
 
-- **Incremental:** cada respaldo sube solo lo nuevo, pero cada uno se puede restaurar como una foto completa del buzón en ese momento.
-- **Cifrado:** los respaldos se cifran en el servidor antes de subir al S3.
-- **Restauración sin riesgo:** lo restaurado aparece en una carpeta `Restaurado-AAAA-MM-DD_HHMM` del mismo buzón. No borra ni sobrescribe correos.
-- **Retención escalonada:** por ejemplo 14 diarios, 8 semanales y 12 mensuales.
-- **Alertas por correo:** cuando un buzón se reduce de golpe (por ejemplo, alguien borró todo) o cuando falla un respaldo.
-- **Verificación semanal:** los domingos revisa el repositorio y descarga al azar un 5 % de los datos para comprobar que no estén dañados. Esa descarga puede tener costo en tu proveedor de S3.
-- **Solo root:** aparece en WHM → Plugins y exige sesión de root.
+# Respaldo de Correo para cPanel / WHM
+
+**Plugin de WHM para respaldar y restaurar los buzones de correo de cPanel en Amazon S3, MinIO o cualquier almacenamiento compatible con S3.**<br>
+Incremental, cifrado y con alertas por correo. Funciona con [restic](https://restic.net).
+
+*WHM plugin to back up and restore cPanel email accounts to Amazon S3 or MinIO with restic: incremental, encrypted, with email alerts.*
+
+[![Pruebas](https://github.com/rosauceda/whm-respaldo-correos/actions/workflows/pruebas.yml/badge.svg)](https://github.com/rosauceda/whm-respaldo-correos/actions/workflows/pruebas.yml)
+[![Versión](https://img.shields.io/github/v/tag/rosauceda/whm-respaldo-correos?label=versi%C3%B3n&sort=semver)](https://github.com/rosauceda/whm-respaldo-correos/tags)
+[![Licencia MIT](https://img.shields.io/badge/licencia-MIT-blue)](LICENSE)
+![cPanel & WHM](https://img.shields.io/badge/cPanel%20%26%20WHM-plugin-ff6c2c)
+![AlmaLinux · Rocky · CloudLinux 8 y 9](https://img.shields.io/badge/AlmaLinux%20%C2%B7%20Rocky%20%C2%B7%20CloudLinux-8%20y%209-1f5fbf)
+![Python 3.6+](https://img.shields.io/badge/python-3.6%2B-3776ab)
+
+[Instalación](#instalación) · [Cómo funciona](#cómo-funciona) · [Restaurar un buzón](#restaurar-un-buzón) · [Seguridad](#seguridad) · [Preguntas frecuentes](#preguntas-frecuentes)
+
+<br>
+
+<img src="docs/img/estado.png" width="900" alt="Pestaña Estado del plugin en WHM: último respaldo, próximo respaldo, cuentas respaldadas y el resultado de cada buzón, con una alerta porque un buzón bajó de 3.4 GB a 512 MB">
+
+<sub>Pestaña <b>Estado</b> con datos de ejemplo.</sub>
+
+</div>
+
+---
+
+## ¿Qué hace?
+
+<table>
+<tr>
+<td width="50%" valign="top">
+
+### 🔁 Respaldo incremental diario
+Cada noche respalda las cuentas que elijas. Solo sube lo nuevo, pero cada respaldo se puede restaurar como una foto completa del buzón en ese momento.
+
+</td>
+<td width="50%" valign="top">
+
+### 🔐 Cifrado en el servidor
+Los correos se cifran **antes** de salir del servidor. Quien tenga acceso al bucket no puede leer nada sin la contraseña del repositorio.
+
+</td>
+</tr>
+<tr>
+<td valign="top">
+
+### ♻️ Restauración sin riesgo
+Lo restaurado aparece en una carpeta nueva `Restaurado-AAAA-MM-DD_HHMM` del mismo buzón. **No borra ni sobrescribe ningún correo.**
+
+</td>
+<td valign="top">
+
+### 🗓️ Retención escalonada
+Por ejemplo 14 respaldos diarios, 8 semanales y 12 mensuales: puedes regresar hasta un año atrás sin guardar todo.
+
+</td>
+</tr>
+<tr>
+<td valign="top">
+
+### 🚨 Alertas por correo
+Te avisa si un buzón se reduce de golpe (por ejemplo, alguien borró todo), si falla un respaldo o si algo no se pudo confirmar.
+
+</td>
+<td valign="top">
+
+### 🩺 Verificación semanal
+Los domingos libera espacio y revisa el repositorio, descargando al azar un 5 % de los datos para comprobar que no estén dañados.
+
+</td>
+</tr>
+<tr>
+<td valign="top">
+
+### 🖥️ Todo desde WHM
+Configuración, estado, restauración y registro en **WHM → Plugins → Respaldo de Correo**. Solo lo puede usar root.
+
+</td>
+<td valign="top">
+
+### ⌨️ También por terminal
+El comando `respaldo-correo` hace lo mismo desde SSH: respaldar, ver respaldos, restaurar y probar la conexión.
+
+</td>
+</tr>
+</table>
+
+## Cómo funciona
+
+```mermaid
+flowchart LR
+    A["Buzones de cPanel<br/>/home/usuario/mail/dominio/cuenta"] -->|"cada noche, con cron"| B["restic<br/>incremental y cifrado"]
+    B -->|"solo lo nuevo, por HTTPS"| C[("Amazon S3<br/>MinIO u otro S3")]
+    C -->|"Restaurar desde WHM"| D["Carpeta Restaurado-…<br/>en el mismo buzón"]
+    B -.->|"si algo falla o un buzón se vacía"| E["Correo de alerta<br/>al administrador"]
+```
+
+1. A la hora que elijas (02:00 por defecto), cron llama al plugin, que respalda una por una las cuentas seleccionadas.
+2. restic lee el buzón, separa lo que cambió desde el respaldo anterior, lo cifra con la contraseña del repositorio y lo sube al bucket.
+3. Antes de dar un respaldo por bueno, el plugin revisa que todo lo guardado sea del dueño del buzón. Después aplica la retención y borra los respaldos vencidos.
+4. Si un buzón bajó mucho de tamaño, si algo falló o si un respaldo no se pudo confirmar, te llega un correo.
+5. Para restaurar, eliges la cuenta y la fecha en WHM. El respaldo se descarga y se importa con Dovecot en una carpeta nueva del mismo buzón.
 
 ## Requisitos
 
-- cPanel & WHM en AlmaLinux, Rocky o CloudLinux 8/9.
-- Python 3.6 o más nuevo (viene con el sistema).
-- Un bucket de S3 y una llave de acceso con permiso de leer, escribir, listar y borrar **solo en ese bucket**.
-- restic: el instalador lo instala desde EPEL si no está.
+- **cPanel & WHM** en AlmaLinux, Rocky Linux o CloudLinux **8 o 9**.
+- Acceso **root** por SSH para instalar.
+- **Python 3.6** o más nuevo. Ya viene con el sistema.
+- **restic**. Si no está, el instalador lo instala desde EPEL.
+- Un **bucket de S3** y una llave de acceso con permiso de leer, escribir, listar y borrar **solo en ese bucket**.
+
+<details>
+<summary><b>Ejemplo de política de IAM para Amazon S3</b></summary>
+
+Cambia `respaldos-correo` por el nombre de tu bucket y asígnala a un usuario de IAM exclusivo para los respaldos:
+
+```json
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Effect": "Allow",
+      "Action": ["s3:ListBucket", "s3:GetBucketLocation"],
+      "Resource": "arn:aws:s3:::respaldos-correo"
+    },
+    {
+      "Effect": "Allow",
+      "Action": ["s3:GetObject", "s3:PutObject", "s3:DeleteObject"],
+      "Resource": "arn:aws:s3:::respaldos-correo/*"
+    }
+  ]
+}
+```
+
+</details>
 
 ## Instalación
 
@@ -28,17 +149,37 @@ git checkout "$(git describe --tags --abbrev=0)"   # la última versión publica
 bash install.sh
 ```
 
-Cada versión se publica como un tag firmado (en GitHub aparece como *Verified*). Instala siempre desde un tag y no desde lo último de `main`.
+> [!TIP]
+> Cada versión se publica como un **tag firmado** (en GitHub aparece como *Verified*). Instala siempre desde un tag y no desde lo último de `main`.
 
-Después, en **WHM → Plugins → Respaldo de Correo → Configuración**:
+El instalador:
 
-1. Llena los datos del S3 y da clic en **Guardar y probar conexión**.
+- Instala restic desde EPEL si no está.
+- Copia el programa a `/usr/local/respaldo-correo` y deja el comando `respaldo-correo`.
+- Genera la contraseña del repositorio en `/etc/respaldo-correo/restic-password`. Nunca la reemplaza si ya existe.
+- Registra el plugin en WHM y programa el respaldo diario.
+- Se puede volver a correr para actualizar: conserva la configuración, la contraseña y el historial.
+
+### Configuración inicial
+
+Entra a **WHM → Plugins → Respaldo de Correo → Configuración**:
+
+1. Elige **Amazon S3** o **MinIO u otro compatible**, llena los datos del bucket y da clic en **Guardar y probar conexión**.
 2. Da clic en **Inicializar repositorio** (solo la primera vez).
-3. Da clic en **Mostrar** en "Contraseña del repositorio" y guárdala en tu gestor de contraseñas. **Sin ella los respaldos no se pueden recuperar.**
-4. Elige las cuentas a respaldar. "Todas" en un dominio incluye también las cuentas que se creen después.
-5. Revisa la hora, la retención y el correo de alertas, y guarda.
+3. Da clic en **Mostrar** en «Contraseña del repositorio» y guárdala en tu gestor de contraseñas.
+4. Elige las cuentas a respaldar. «Todas» en un dominio incluye también las cuentas que se creen después.
+5. Revisa la hora, la retención y el correo de alertas, y da clic en **Guardar configuración**.
 
-Para actualizar a una versión nueva, en esa carpeta:
+> [!IMPORTANT]
+> **Sin la contraseña del repositorio los respaldos no se pueden recuperar.** Si pierdes el servidor y no la guardaste, no hay forma de abrirlos.
+
+<div align="center">
+<img src="docs/img/configuracion.png" width="820" alt="Pestaña Configuración: datos del bucket S3, contraseña del repositorio, horario y retención">
+</div>
+
+### Actualizar
+
+En la carpeta donde clonaste el repositorio:
 
 ```bash
 git fetch --tags origin
@@ -46,29 +187,79 @@ git checkout "$(git describe --tags --abbrev=0 origin/main)"
 bash install.sh
 ```
 
-Se conservan la configuración, la contraseña y el historial.
-
 Si antes usabas los scripts manuales (`/root/.config/respaldo-correo`), el instalador importa su configuración y su contraseña. Quita la línea de `respaldo_buzon.sh` de `crontab -e` para no respaldar dos veces.
 
 ## Uso
 
-| Pestaña | Para qué |
+| Pestaña | Para qué sirve |
 |---|---|
-| Estado | Último respaldo por cuenta, tamaño, alertas y errores. Botón para respaldar una cuenta o todas ahora. |
-| Restaurar | Elige la cuenta, ve sus respaldos y restaura el que quieras. |
-| Configuración | S3, contraseña, horario, retención, alertas y cuentas. |
-| Registro | Historial de trabajos y log general. |
+| **Estado** | Último respaldo de cada cuenta, tamaño, alertas y errores. Botones para respaldar una cuenta o todas en ese momento. |
+| **Restaurar** | Elige la cuenta, ve sus respaldos y restaura el que quieras. |
+| **Configuración** | S3, contraseña, horario, retención, alertas y cuentas a respaldar. |
+| **Registro** | Historial de trabajos y log general. |
 
-También funciona desde la terminal:
+### Línea de comandos
 
 ```bash
-respaldo-correo respaldar                          # respaldar las cuentas configuradas
-respaldo-correo respaldar usuario@midominio.com       # respaldar una cuenta
-respaldo-correo snapshots usuario@midominio.com       # ver sus respaldos
-respaldo-correo restaurar usuario@midominio.com latest
-respaldo-correo probar                             # probar la conexión con el S3
+respaldo-correo respaldar                              # respalda las cuentas configuradas
+respaldo-correo respaldar usuario@midominio.com        # respalda una cuenta
+respaldo-correo snapshots usuario@midominio.com        # lista sus respaldos
+respaldo-correo restaurar usuario@midominio.com latest # restaura el más reciente
+respaldo-correo restaurar usuario@midominio.com 3fa91c27   # o uno por su ID
+respaldo-correo cuentas                                # buzones del servidor y cuáles se respaldan
+respaldo-correo probar                                 # prueba la conexión con el S3
 respaldo-correo --help
 ```
+
+## Restaurar un buzón
+
+1. Entra a **WHM → Plugins → Respaldo de Correo → Restaurar**.
+2. Elige la cuenta y da clic en **Ver respaldos**.
+3. Da clic en **Restaurar** junto a la fecha que necesitas.
+4. Al terminar, en el buzón aparece la carpeta `Restaurado-AAAA-MM-DD_HHMM` con todas sus subcarpetas. El usuario la ve en Outlook, Thunderbird o el webmail, mueve lo que necesite y después la puede borrar.
+
+<div align="center">
+<img src="docs/img/restaurar.png" width="820" alt="Pestaña Restaurar: lista de respaldos de una cuenta con fecha, ID, tamaño y botón Restaurar">
+</div>
+
+Si restauras el mismo respaldo dos veces, la segunda carpeta se llama `Restaurado-…-2` para no duplicar correos.
+
+En la lista, un respaldo puede aparecer como:
+
+- **Incompleto:** restic no pudo leer todos los archivos. Se conserva y se puede restaurar a propósito, pero nunca cuenta como respaldo completo.
+- **Sin confirmar:** se guardó, pero todavía no se revisa. Se revisa al empezar el siguiente respaldo.
+
+## Alertas por correo
+
+Llega un correo al «Correo de alertas» cuando:
+
+| Situación | Qué hace el plugin |
+|---|---|
+| Un buzón baja de golpe (más del 50 % por defecto, en buzones de más de 10 MB) | Avisa y **no** borra respaldos anteriores en esa corrida. |
+| Falla el respaldo de una cuenta | Avisa con el error. La cuenta sigue intentándose cada noche. |
+| Un dominio seleccionado ya no tiene buzones | Avisa. Puede ser una cuenta borrada, movida o suspendida. |
+| Un respaldo trae archivos que no son del dueño del buzón | Lo descarta y avisa (ver [Seguridad](#seguridad)). |
+| Falla la limpieza o la verificación semanal | Avisa. Si falló la verificación, el repositorio puede estar dañado. |
+| El respaldo programado no pudo ni empezar | Avisa. Por ejemplo: sin configurar o sin cuentas. |
+
+En la pestaña **Estado** también aparece un aviso si el respaldo automático no ha corrido en más de 36 horas.
+
+## Seguridad
+
+Lo que hace el plugin:
+
+- **Solo root.** La pantalla exige una sesión de root en WHM.
+- **Cifrado antes de subir.** restic cifra con AES-256 y autentica cada dato, así que el proveedor de S3 no puede leer ni alterar los respaldos sin que se note.
+- **Contraseña protegida.** Se genera al instalar, queda con permisos 600 y en pantalla se oculta sola después de un minuto.
+- **Protección contra enlaces simbólicos.** El usuario de cPanel controla su carpeta home. El plugin no sigue enlaces simbólicos y revisa que todo lo respaldado, y luego lo restaurado, sea del dueño del buzón. Así nadie puede colarse archivos de root o de otra cuenta.
+- **HTTPS obligatorio.** Un endpoint `http://` se rechaza, salvo que marques «Permitir HTTP sin cifrar» para un S3 en una red privada de confianza.
+- **Versiones firmadas** y pruebas automáticas en cada cambio.
+
+Recomendaciones:
+
+- **Activa el versionado del bucket** y una regla que conserve unos 30 días las versiones borradas. restic necesita permiso de borrar para limpiar respaldos vencidos; con el versionado, aunque alguien entre al servidor y borre el repositorio, se puede recuperar desde el S3.
+- Usa un **bucket exclusivo** y una llave que solo tenga acceso a ese bucket.
+- Guarda los respaldos **fuera de la infraestructura del servidor**. Si el S3 está en el mismo lugar, no es un respaldo externo.
 
 ## Dónde queda cada cosa
 
@@ -83,12 +274,61 @@ respaldo-correo --help
 | `/usr/local/respaldo-correo/` | Programa. |
 | `/usr/local/cpanel/whostmgr/docroot/cgi/respaldo_correo/` | Pantalla de WHM. |
 
-## Recomendaciones de seguridad
+## Preguntas frecuentes
 
-- **Activa el versionado del bucket** y una regla que conserve unos 30 días las versiones borradas. restic necesita permiso de borrar para limpiar respaldos vencidos; con el versionado, aunque alguien entre al servidor y borre el repositorio, se puede recuperar desde el S3.
-- Usa un **bucket exclusivo** para esto y una llave que solo tenga acceso a ese bucket.
-- Con MinIO u otro S3, usa un endpoint **https://**. El plugin rechaza `http://` salvo que marques «Permitir HTTP sin cifrar», pensado solo para un S3 en una red privada de confianza.
-- Si el S3 está en la misma infraestructura que el servidor, no es un respaldo externo. Para el correo conviene otra ubicación.
+<details>
+<summary><b>¿Restaurar borra o sobrescribe correos?</b></summary>
+
+No. Lo restaurado siempre va a una carpeta nueva `Restaurado-…` dentro del mismo buzón. Los correos actuales no se tocan.
+
+</details>
+
+<details>
+<summary><b>¿Qué cuentas respalda?</b></summary>
+
+Las cuentas de correo creadas en cPanel (`usuario@dominio`), que viven en `/home/USUARIO/mail/DOMINIO/CUENTA`. Puedes elegir cuentas sueltas o «Todas» las de un dominio, incluidas las que se creen después. El buzón predeterminado del usuario de cPanel (el que no lleva dominio) no se respalda.
+
+</details>
+
+<details>
+<summary><b>¿Funciona con Wasabi, Backblaze B2, DigitalOcean Spaces u otros?</b></summary>
+
+Con cualquier almacenamiento compatible con S3 que funcione con restic. Elige «MinIO u otro compatible con S3», escribe el endpoint `https://` de tu proveedor y usa **Guardar y probar conexión** para comprobarlo.
+
+</details>
+
+<details>
+<summary><b>¿Cuánto espacio ocupa en el S3?</b></summary>
+
+El primer respaldo ocupa más o menos lo que pesan los buzones, o menos si el repositorio se creó con restic 0.14 o más nuevo, que comprime. Los siguientes solo suben lo que cambió, y lo repetido entre cuentas o entre fechas se guarda una sola vez.
+
+</details>
+
+<details>
+<summary><b>Perdí el servidor. ¿Cómo recupero los correos?</b></summary>
+
+Necesitas la contraseña del repositorio que guardaste:
+
+1. Instala cPanel y el plugin en el servidor nuevo y crea las cuentas de correo.
+2. Pon la contraseña guardada en `/etc/respaldo-correo/restic-password` (permisos 600), en lugar de la que generó el instalador.
+3. En **Configuración**, escribe los mismos datos del bucket y da clic en **Guardar y probar conexión**. **No** inicialices el repositorio: ya existe.
+4. Restaura cada cuenta desde la pestaña **Restaurar**.
+
+</details>
+
+<details>
+<summary><b>¿Cuánto cuesta?</b></summary>
+
+El plugin es gratuito (licencia MIT). Solo pagas el almacenamiento de tu proveedor de S3. Toma en cuenta que la verificación semanal descarga un 5 % de los datos, y eso puede tener costo.
+
+</details>
+
+<details>
+<summary><b>¿Por qué una cuenta aparece con «Alerta»?</b></summary>
+
+Lo más común es que el buzón bajó mucho de tamaño desde el respaldo anterior. Si fue intencional (alguien limpió su correo), no hay que hacer nada. Si no, los respaldos anteriores siguen disponibles en la pestaña **Restaurar**. El mensaje junto a la alerta dice exactamente qué pasó.
+
+</details>
 
 ## Desinstalar
 
@@ -97,9 +337,9 @@ bash /usr/local/respaldo-correo/uninstall.sh            # conserva configuració
 bash /usr/local/respaldo-correo/uninstall.sh --purgar   # borra todo (deja una copia de la contraseña en /root)
 ```
 
-Desinstalar nunca borra los respaldos que están en el S3.
+Desinstalar **nunca** borra los respaldos que están en el S3.
 
-## Pruebas
+## Desarrollo y pruebas
 
 ```bash
 python3 -m unittest discover -s tests -v
@@ -110,3 +350,5 @@ No necesitan root, restic, cPanel ni S3: restic se simula con un repositorio en 
 ## Licencia
 
 MIT. Consulta el archivo [LICENSE](LICENSE).
+
+<sub>**Palabras clave:** cPanel, WHM, plugin de WHM, plugin de cPanel, respaldo de correo, respaldo de buzones, backup de correo, copia de seguridad de correo electrónico, restaurar correos, email backup, mailbox backup, cPanel email backup, WHM backup plugin, Dovecot, Maildir, mdbox, restic, Amazon S3, AWS S3, MinIO, S3 compatible, AlmaLinux, Rocky Linux, CloudLinux.</sub>
