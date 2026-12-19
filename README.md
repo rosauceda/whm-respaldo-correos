@@ -182,7 +182,7 @@ Entra a **WHM → Plugins → Respaldo de Correo → Configuración**:
 En la carpeta donde clonaste el repositorio:
 
 ```bash
-git fetch --tags origin
+git fetch --tags --force origin
 git checkout "$(git describe --tags --abbrev=0 origin/main)"
 bash install.sh
 ```
