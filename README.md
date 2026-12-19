@@ -93,10 +93,10 @@ El comando `respaldo-correo` hace lo mismo desde SSH: respaldar, ver respaldos, 
 
 ```mermaid
 flowchart TD
-    A["📬 Buzones de cPanel<br/>/home/usuario/mail/dominio/cuenta"] -->|"cada noche, con cron"| B["🔐 restic<br/>respaldo incremental y cifrado"]
-    B -->|"solo lo nuevo, por HTTPS"| C[("☁️ Amazon S3<br/>MinIO u otro S3")]
-    B -.->|"si algo falla o un buzón se vacía"| E["🚨 Correo de alerta<br/>al administrador"]
-    C -->|"Restaurar desde WHM"| D["📂 Carpeta Restaurado-…<br/>en el mismo buzón"]
+    A["Buzones de cPanel<br/>/home/usuario/mail/dominio/cuenta"] -->|"cada noche, con cron"| B["restic<br/>respaldo incremental y cifrado"]
+    B -->|"solo lo nuevo, por HTTPS"| C[("Amazon S3<br/>MinIO u otro S3")]
+    B -.->|"si algo falla o un buzón se vacía"| E["Correo de alerta<br/>al administrador"]
+    C -->|"Restaurar desde WHM"| D["Carpeta Restaurado-…<br/>en el mismo buzón"]
 ```
 
 1. A la hora que elijas (02:00 por defecto), cron llama al plugin, que respalda una por una las cuentas seleccionadas.
