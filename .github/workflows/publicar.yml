@@ -1,0 +1,124 @@
+name: Publicar versión
+
+# Cada tag firmado vX.Y.Z se publica como Release con el paquete listo para instalar:
+#   https://github.com/<repo>/releases/latest/download/whm-respaldo-correos.tar.gz
+# Para publicar un tag que ya existía, córrelo a mano desde la pestaña Actions.
+on:
+  push:
+    tags: ["v[0-9]+.[0-9]+.[0-9]+"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Tag ya publicado, por ejemplo v1.0.10"
+        required: true
+
+permissions: {}
+
+concurrency:
+  group: publicar-${{ inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
+jobs:
+  publicar:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write      # crear la Release y subir el paquete
+      id-token: write      # firmar la atestación de origen
+      attestations: write
+    env:
+      TAG: ${{ inputs.tag || github.ref_name }}
+      PAQUETE: whm-respaldo-correos.tar.gz
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Revisar el tag (firma, rama y versión)
+        run: |
+          set -euo pipefail
+          falla() { echo "::error::$*"; exit 1; }
+          [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || falla "El tag '$TAG' no tiene la forma vX.Y.Z."
+          # checkout deja los tags anotados como ligeros: se trae el original, con su firma.
+          git fetch --force origin "refs/tags/$TAG:refs/tags/$TAG"
+          [ "$(git cat-file -t "$TAG")" = tag ] || falla "$TAG no es un tag anotado y firmado."
+          # Las llaves autorizadas se leen de main, no del commit del tag.
+          git show origin/main:.github/firmantes > "$RUNNER_TEMP/firmantes"
+          git -c gpg.ssh.allowedSignersFile="$RUNNER_TEMP/firmantes" -c gpg.minTrustLevel=fully \
+            verify-tag "$TAG" || falla "$TAG no está firmado con una llave de .github/firmantes."
+          git merge-base --is-ancestor "$TAG^{commit}" origin/main || falla "$TAG no apunta a un commit de main."
+          VERSION="${TAG#v}"
+          [ "$(git show "$TAG:VERSION" | tr -d '[:space:]')" = "$VERSION" ] || falla "El archivo VERSION no dice $VERSION."
+          git show "$TAG:lib/rc_core.py" | grep -xF "VERSION = \"$VERSION\"" >/dev/null || falla "lib/rc_core.py no dice VERSION = \"$VERSION\"."
+
+      - name: Armar el paquete
+        run: |
+          set -euo pipefail
+          mkdir dist
+          git archive --format=tar.gz --prefix=whm-respaldo-correos/ -o "dist/$PAQUETE" "$TAG"
+          (cd dist && sha256sum "$PAQUETE" > "$PAQUETE.sha256" && cat "$PAQUETE.sha256")
+
+      - name: Probar el paquete tal como se publica
+        run: |
+          set -euo pipefail
+          mkdir "$RUNNER_TEMP/prueba"
+          tar xzf "dist/$PAQUETE" -C "$RUNNER_TEMP/prueba"
+          cd "$RUNNER_TEMP/prueba/whm-respaldo-correos"
+          [ "$(cat VERSION)" = "${TAG#v}" ]
+          for f in install.sh uninstall.sh; do bash -n "$f"; done
+          python3 -m unittest discover -s tests
+
+      - name: Atestación de origen
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: dist/${{ env.PAQUETE }}
+
+      - name: Publicar la Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          VERSION="${TAG#v}"
+          ANTERIOR="$(git describe --tags --abbrev=0 --match 'v[0-9]*' "$TAG^" 2>/dev/null || true)"
+          URL="https://github.com/$GITHUB_REPOSITORY"
+          {
+            echo "## Instalar o actualizar"
+            echo
+            echo "En el servidor, como root:"
+            echo
+            echo '```bash'
+            echo "curl -LO $URL/releases/download/$TAG/$PAQUETE"
+            echo "tar xzf $PAQUETE && cd whm-respaldo-correos && bash install.sh"
+            echo '```'
+            echo
+            echo "Al actualizar, el instalador conserva la configuración, la contraseña del repositorio y el historial."
+            echo
+            if [ -n "$ANTERIOR" ]; then
+              echo "## Cambios desde $ANTERIOR"
+              echo
+              git log --no-merges --format='- %s' "$ANTERIOR..$TAG" | grep -v '^- Versión ' || true
+              echo
+            fi
+            echo "## Verificar el paquete"
+            echo
+            echo "Sale del tag firmado \`$TAG\` (en GitHub aparece como *Verified*) y se armó y probó en GitHub Actions."
+            echo
+            echo '```bash'
+            echo "# Que no se dañó al bajarlo:"
+            echo "curl -LO $URL/releases/download/$TAG/$PAQUETE.sha256"
+            echo "sha256sum -c $PAQUETE.sha256"
+            echo
+            echo "# Que lo armó este repositorio en GitHub Actions:"
+            echo "gh attestation verify $PAQUETE -R $GITHUB_REPOSITORY"
+            echo '```'
+          } > "$RUNNER_TEMP/notas.md"
+          ARCHIVOS=("dist/$PAQUETE" "dist/$PAQUETE.sha256")
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "${ARCHIVOS[@]}" --clobber
+            gh release edit "$TAG" --title "Versión $VERSION" --notes-file "$RUNNER_TEMP/notas.md"
+          else
+            gh release create "$TAG" "${ARCHIVOS[@]}" --verify-tag \
+              --title "Versión $VERSION" --notes-file "$RUNNER_TEMP/notas.md"
+          fi

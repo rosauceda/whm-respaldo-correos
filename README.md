@@ -10,7 +10,7 @@ Incremental, cifrado y con alertas por correo. Funciona con [restic](https://res
 *WHM plugin to back up and restore cPanel email accounts to Amazon S3 or MinIO with restic: incremental, encrypted, with email alerts.*
 
 [![Pruebas](https://github.com/rosauceda/whm-respaldo-correos/actions/workflows/pruebas.yml/badge.svg)](https://github.com/rosauceda/whm-respaldo-correos/actions/workflows/pruebas.yml)
-[![Versión](https://img.shields.io/github/v/tag/rosauceda/whm-respaldo-correos?label=versi%C3%B3n&sort=semver)](https://github.com/rosauceda/whm-respaldo-correos/tags)
+[![Versión](https://img.shields.io/github/v/release/rosauceda/whm-respaldo-correos?label=versi%C3%B3n&sort=semver)](https://github.com/rosauceda/whm-respaldo-correos/releases/latest)
 [![Licencia MIT](https://img.shields.io/badge/licencia-MIT-blue)](LICENSE)
 ![cPanel & WHM](https://img.shields.io/badge/cPanel%20%26%20WHM-plugin-ff6c2c)
 ![AlmaLinux · Rocky · CloudLinux 8 y 9](https://img.shields.io/badge/AlmaLinux%20%C2%B7%20Rocky%20%C2%B7%20CloudLinux-8%20y%209-1f5fbf)
@@ -143,14 +143,28 @@ Cambia `respaldos-correo` por el nombre de tu bucket y asígnala a un usuario de
 En el servidor, como root:
 
 ```bash
-git clone https://github.com/rosauceda/whm-respaldo-correos.git
-cd whm-respaldo-correos
-git checkout "$(git describe --tags --abbrev=0)"   # la última versión publicada
-bash install.sh
+curl -LO https://github.com/rosauceda/whm-respaldo-correos/releases/latest/download/whm-respaldo-correos.tar.gz
+tar xzf whm-respaldo-correos.tar.gz && cd whm-respaldo-correos && bash install.sh
 ```
 
 > [!TIP]
-> Cada versión se publica como un **tag firmado** (en GitHub aparece como *Verified*). Instala siempre desde un tag y no desde lo último de `main`.
+> Esto baja la última versión publicada en [Releases](https://github.com/rosauceda/whm-respaldo-correos/releases). Cada una sale de un **tag firmado** (en GitHub aparece como *Verified*) y GitHub Actions la arma y la prueba antes de publicarla. No instales desde lo último de `main`.
+
+<details>
+<summary><b>Verificar el paquete antes de instalar (opcional)</b></summary>
+
+```bash
+# Que no se dañó al bajarlo:
+curl -LO https://github.com/rosauceda/whm-respaldo-correos/releases/latest/download/whm-respaldo-correos.tar.gz.sha256
+sha256sum -c whm-respaldo-correos.tar.gz.sha256
+
+# Que lo armó este repositorio en GitHub Actions:
+gh attestation verify whm-respaldo-correos.tar.gz -R rosauceda/whm-respaldo-correos
+```
+
+`gh attestation verify` necesita [GitHub CLI](https://cli.github.com); si no la tienes en el servidor, córrelo en tu computadora con el mismo archivo.
+
+</details>
 
 El instalador:
 
@@ -179,13 +193,26 @@ Entra a **WHM → Plugins → Respaldo de Correo → Configuración**:
 
 ### Actualizar
 
-En la carpeta donde clonaste el repositorio:
+Los mismos pasos que para instalar, en la carpeta donde lo descargaste. El `rm -rf` borra solo el paquete anterior; la configuración, la contraseña y el historial están en otro lado y el instalador los conserva:
+
+```bash
+rm -rf whm-respaldo-correos whm-respaldo-correos.tar.gz
+curl -LO https://github.com/rosauceda/whm-respaldo-correos/releases/latest/download/whm-respaldo-correos.tar.gz
+tar xzf whm-respaldo-correos.tar.gz && cd whm-respaldo-correos && bash install.sh
+```
+
+<details>
+<summary><b>Si lo instalaste con <code>git clone</code></b></summary>
+
+En la carpeta del repositorio:
 
 ```bash
 git fetch --tags --force origin
 git checkout "$(git describe --tags --abbrev=0 origin/main)"
 bash install.sh
 ```
+
+</details>
 
 Si antes usabas los scripts manuales (`/root/.config/respaldo-correo`), el instalador importa su configuración y su contraseña. Quita la línea de `respaldo_buzon.sh` de `crontab -e` para no respaldar dos veces.
 
@@ -255,7 +282,7 @@ Lo que hace el plugin:
 - **Contraseña protegida.** Se genera al instalar, queda con permisos 600 y en pantalla se oculta sola después de un minuto.
 - **Protección contra enlaces simbólicos.** El usuario de cPanel controla su carpeta home. El plugin no sigue enlaces simbólicos y revisa que todo lo respaldado, y luego lo restaurado, sea del dueño del buzón. Así nadie puede colarse archivos de root o de otra cuenta.
 - **HTTPS obligatorio.** Un endpoint `http://` se rechaza, salvo que marques «Permitir HTTP sin cifrar» para un S3 en una red privada de confianza.
-- **Versiones firmadas** y pruebas automáticas en cada cambio.
+- **Versiones firmadas.** Cada Release sale de un tag firmado y se publica con una atestación de origen que se comprueba con `gh attestation verify`. Las pruebas corren en cada cambio.
 
 Recomendaciones:
 
@@ -348,6 +375,18 @@ python3 -m unittest discover -s tests -v
 ```
 
 No necesitan root, restic, cPanel ni S3: restic se simula con un repositorio en memoria y las rutas del sistema se cambian por una carpeta temporal. Cubren el manejo de enlaces simbólicos, la revisión de que todo lo respaldado y lo restaurado sea del dueño del buzón, la clasificación de respaldos incompletos, la confirmación de los pendientes (incluida la migración desde la 1.0.4), las alertas por correo, la restauración y la configuración (incluido el uso de HTTP). Corren en GitHub Actions con Python 3.6, 3.9 y 3.12 en cada cambio.
+
+### Publicar una versión
+
+1. Cambia el número en `VERSION` y en `VERSION = "…"` de `lib/rc_core.py`, y haz el commit «Versión X.Y.Z».
+2. Crea el tag firmado y súbelo:
+
+   ```bash
+   git tag -s vX.Y.Z -m "Versión X.Y.Z"
+   git push origin main vX.Y.Z
+   ```
+
+El workflow [Publicar versión](.github/workflows/publicar.yml) revisa que el tag esté firmado con una llave de [`.github/firmantes`](.github/firmantes), que apunte a un commit de `main` y que coincida con `VERSION`. Luego arma `whm-respaldo-correos.tar.gz`, lo prueba y lo publica como Release con su SHA-256 y su atestación.
 
 ## Licencia
 

@@ -1,0 +1,5 @@
+# Lo que no va en el paquete que se instala en el servidor (git archive).
+.gitattributes export-ignore
+.gitignore export-ignore
+.github export-ignore
+docs export-ignore
