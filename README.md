@@ -220,10 +220,16 @@ cd "$(mktemp -d)" &&
 En la carpeta del repositorio:
 
 ```bash
-git fetch --tags --force origin
-git checkout "$(git describe --tags --abbrev=0 origin/main)"
-bash install.sh
+git fetch --tags --force origin &&
+  TAG="$(git describe --tags --abbrev=0 origin/main)" &&
+  git show origin/main:.github/firmantes > .git/firmantes &&
+  git -c gpg.ssh.allowedSignersFile=.git/firmantes -c gpg.minTrustLevel=fully verify-tag "$TAG" &&
+  git checkout "$TAG" &&
+  bash install.sh
 ```
+
+- **Todo va encadenado con `&&`.** Si falla la descarga, la firma o el cambio de versión (por ejemplo, porque tienes cambios locales), se detiene ahí y no instala nada.
+- **`verify-tag`** comprueba que el tag esté firmado con una llave de [`.github/firmantes`](.github/firmantes), igual que el workflow que publica las versiones. Necesita git 2.34 o más nuevo; con uno más viejo falla y no instala.
 
 </details>
 
