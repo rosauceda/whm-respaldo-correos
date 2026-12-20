@@ -224,12 +224,14 @@ git fetch --tags --force origin &&
   TAG="$(git describe --tags --abbrev=0 origin/main)" &&
   git show origin/main:.github/firmantes > .git/firmantes &&
   git -c gpg.ssh.allowedSignersFile=.git/firmantes -c gpg.minTrustLevel=fully verify-tag "$TAG" &&
-  git checkout "$TAG" &&
+  git checkout --detach "refs/tags/$TAG" &&
+  git diff --exit-code --stat "refs/tags/$TAG^{commit}" -- &&
   bash install.sh
 ```
 
-- **Todo va encadenado con `&&`.** Si falla la descarga, la firma o el cambio de versión (por ejemplo, porque tienes cambios locales), se detiene ahí y no instala nada.
+- **Todo va encadenado con `&&`.** Si falla la descarga, la firma o el cambio de versión, se detiene ahí y no instala nada.
 - **`verify-tag`** comprueba que el tag esté firmado con una llave de [`.github/firmantes`](.github/firmantes), igual que el workflow que publica las versiones. Necesita git 2.34 o más nuevo; con uno más viejo falla y no instala.
+- **`git diff`** revisa que los archivos sean exactamente los del tag. Si cambiaste algo en la carpeta, `git checkout` puede conservar esos cambios; en ese caso muestra qué archivos tienen cambios y no instala. Guárdalos con `git stash` (o descártalos) y vuelve a correr el bloque.
 
 </details>
 
