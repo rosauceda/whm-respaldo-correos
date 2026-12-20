@@ -148,7 +148,7 @@ tar xzf whm-respaldo-correos.tar.gz && cd whm-respaldo-correos && bash install.s
 ```
 
 > [!TIP]
-> Esto baja la última versión publicada en [Releases](https://github.com/rosauceda/whm-respaldo-correos/releases). Cada una sale de un **tag firmado** (en GitHub aparece como *Verified*) y GitHub Actions la arma y la prueba antes de publicarla. No instales desde lo último de `main`.
+> Esto baja la última versión publicada en [Releases](https://github.com/rosauceda/whm-respaldo-correos/releases). Cada una sale de un **tag firmado** (en GitHub aparece como *Verified*), GitHub Actions la arma y la prueba antes de publicarla, y es **inmutable**: una vez publicada, nadie puede cambiar sus archivos ni mover su tag. No instales desde lo último de `main`.
 
 El instalador:
 
@@ -160,19 +160,19 @@ El instalador:
 
 ### Comprobar el paquete antes de instalarlo (recomendado)
 
-El instalador corre como root, así que conviene comprobar el paquete antes de correrlo. Es lo mismo de arriba, con dos revisiones entre la descarga y la instalación:
+El instalador corre como root, así que conviene comprobar el paquete antes de correrlo. Es lo mismo de arriba, con dos revisiones entre la descarga y la instalación. Van encadenadas con `&&`: si una falla, se detiene ahí y no instala nada, aunque pegues el bloque completo.
 
 ```bash
 curl -LO https://github.com/rosauceda/whm-respaldo-correos/releases/latest/download/whm-respaldo-correos.tar.gz
 curl -LO https://github.com/rosauceda/whm-respaldo-correos/releases/latest/download/whm-respaldo-correos.tar.gz.sha256
 
-# Que no se dañó al bajarlo:
-sha256sum -c whm-respaldo-correos.tar.gz.sha256
-
-# Que lo armó este repositorio en GitHub Actions:
-gh attestation verify whm-respaldo-correos.tar.gz -R rosauceda/whm-respaldo-correos
-
-tar xzf whm-respaldo-correos.tar.gz && cd whm-respaldo-correos && bash install.sh
+# 1) que no se dañó al bajarlo
+# 2) que lo armó este repositorio en GitHub Actions
+sha256sum -c whm-respaldo-correos.tar.gz.sha256 &&
+  gh attestation verify whm-respaldo-correos.tar.gz -R rosauceda/whm-respaldo-correos &&
+  tar xzf whm-respaldo-correos.tar.gz &&
+  cd whm-respaldo-correos &&
+  bash install.sh
 ```
 
 `gh attestation verify` necesita [GitHub CLI](https://cli.github.com). Si no la tienes en el servidor, baja el mismo archivo en tu computadora, córrelo ahí y compara el SHA-256 con el del servidor.
@@ -208,7 +208,7 @@ tar xzf whm-respaldo-correos.tar.gz && cd whm-respaldo-correos && bash install.s
 
 - **`mktemp -d`** crea una carpeta nueva y vacía para bajar el paquete. Así no se pisa ni se borra nada de lo que tengas, como un paquete viejo o un clon con cambios.
 - **El instalador** copia el programa a `/usr/local/respaldo-correo` y conserva la configuración, la contraseña del repositorio y el historial. Después de instalar, la carpeta temporal ya no se usa.
-- **Para comprobar el paquete**, baja también el `.sha256` y haz las dos revisiones de [Comprobar el paquete](#comprobar-el-paquete-antes-de-instalarlo-recomendado) antes del `tar`.
+- **Para comprobar el paquete**, usa el bloque de [Comprobar el paquete](#comprobar-el-paquete-antes-de-instalarlo-recomendado) dentro de la carpeta temporal, en lugar de las dos últimas líneas.
 - **Para ver qué cambió** en cada versión, revisa [Releases](https://github.com/rosauceda/whm-respaldo-correos/releases).
 
 <details>
@@ -292,7 +292,7 @@ Lo que hace el plugin:
 - **Contraseña protegida.** Se genera al instalar, queda con permisos 600 y en pantalla se oculta sola después de un minuto.
 - **Protección contra enlaces simbólicos.** El usuario de cPanel controla su carpeta home. El plugin no sigue enlaces simbólicos y revisa que todo lo respaldado, y luego lo restaurado, sea del dueño del buzón. Así nadie puede colarse archivos de root o de otra cuenta.
 - **HTTPS obligatorio.** Un endpoint `http://` se rechaza, salvo que marques «Permitir HTTP sin cifrar» para un S3 en una red privada de confianza.
-- **Versiones firmadas.** Cada Release sale de un tag firmado y se publica con una atestación de origen que se comprueba con `gh attestation verify`. Las pruebas corren en cada cambio.
+- **Versiones firmadas e inmutables.** Cada Release sale de un tag firmado, se publica con una atestación de origen que se comprueba con `gh attestation verify` y, una vez publicada, sus archivos y su tag no se pueden cambiar. Las pruebas corren en cada cambio.
 
 Recomendaciones:
 
@@ -396,7 +396,7 @@ No necesitan root, restic, cPanel ni S3: restic se simula con un repositorio en 
    git push origin main vX.Y.Z
    ```
 
-El workflow [Publicar versión](.github/workflows/publicar.yml) revisa que el tag esté firmado con una llave de [`.github/firmantes`](.github/firmantes), que apunte a un commit de `main` y que coincida con `VERSION`. Luego arma `whm-respaldo-correos.tar.gz`, lo prueba y lo publica como Release con su SHA-256 y su atestación.
+El workflow [Publicar versión](.github/workflows/publicar.yml) revisa que el tag esté firmado con una llave de [`.github/firmantes`](.github/firmantes), que apunte a un commit de `main` y que coincida con `VERSION`. Luego arma `whm-respaldo-correos.tar.gz`, lo prueba y lo publica como Release inmutable con su SHA-256 y su atestación. Una Release publicada no se reemplaza: si algo salió mal, se corrige con una versión nueva.
 
 ## Licencia
 

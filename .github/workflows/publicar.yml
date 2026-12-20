@@ -1,6 +1,6 @@
 name: Publicar versión
 
-# Cada tag firmado vX.Y.Z se publica como Release con el paquete listo para instalar:
+# Cada tag firmado vX.Y.Z se publica como Release inmutable con el paquete listo para instalar:
 #   https://github.com/<repo>/releases/latest/download/whm-respaldo-correos.tar.gz
 # Para publicar un tag que ya existía, córrelo a mano desde la pestaña Actions.
 on:
@@ -80,45 +80,63 @@ jobs:
           GH_REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
+          falla() { echo "::error::$*"; exit 1; }
           VERSION="${TAG#v}"
           ANTERIOR="$(git describe --tags --abbrev=0 --match 'v[0-9]*' "$TAG^" 2>/dev/null || true)"
           URL="https://github.com/$GITHUB_REPOSITORY"
+          BAJAR="$URL/releases/download/$TAG/$PAQUETE"
           {
             echo "## Instalar o actualizar"
             echo
             echo "En el servidor, como root:"
             echo
             echo '```bash'
-            echo "curl -LO $URL/releases/download/$TAG/$PAQUETE"
+            echo 'cd "$(mktemp -d)"'
+            echo "curl -LO $BAJAR"
             echo "tar xzf $PAQUETE && cd whm-respaldo-correos && bash install.sh"
             echo '```'
             echo
             echo "Al actualizar, el instalador conserva la configuración, la contraseña del repositorio y el historial."
             echo
+            echo "## Comprobar el paquete antes de instalarlo (recomendado)"
+            echo
+            echo "Sale del tag firmado \`$TAG\` y se armó y probó en GitHub Actions. La Release es inmutable: sus archivos no se pueden cambiar después de publicarla."
+            echo
+            echo '```bash'
+            echo 'cd "$(mktemp -d)"'
+            echo "curl -LO $BAJAR"
+            echo "curl -LO $BAJAR.sha256"
+            echo
+            echo "# Si una revisión falla, se detiene y no instala nada."
+            echo "sha256sum -c $PAQUETE.sha256 &&"
+            echo "  gh attestation verify $PAQUETE -R $GITHUB_REPOSITORY &&"
+            echo "  tar xzf $PAQUETE &&"
+            echo "  cd whm-respaldo-correos &&"
+            echo "  bash install.sh"
+            echo '```'
             if [ -n "$ANTERIOR" ]; then
+              echo
               echo "## Cambios desde $ANTERIOR"
               echo
               git log --no-merges --format='- %s' "$ANTERIOR..$TAG" | grep -v '^- Versión ' || true
-              echo
             fi
-            echo "## Verificar el paquete"
-            echo
-            echo "Sale del tag firmado \`$TAG\` (en GitHub aparece como *Verified*) y se armó y probó en GitHub Actions."
-            echo
-            echo '```bash'
-            echo "# Que no se dañó al bajarlo:"
-            echo "curl -LO $URL/releases/download/$TAG/$PAQUETE.sha256"
-            echo "sha256sum -c $PAQUETE.sha256"
-            echo
-            echo "# Que lo armó este repositorio en GitHub Actions:"
-            echo "gh attestation verify $PAQUETE -R $GITHUB_REPOSITORY"
-            echo '```'
           } > "$RUNNER_TEMP/notas.md"
+
+          # Se arma como borrador y se publica al final, con todo subido: desde ahí la
+          # Release es inmutable (nadie puede cambiar sus archivos ni mover el tag).
           ARCHIVOS=("dist/$PAQUETE" "dist/$PAQUETE.sha256")
-          if gh release view "$TAG" >/dev/null 2>&1; then
+          if BORRADOR="$(gh release view "$TAG" --json isDraft --jq .isDraft 2>/dev/null)"; then
+            # Solo se completa el borrador que dejó una corrida que falló; una publicada no se toca.
+            [ "$BORRADOR" = true ] || falla "La Release $TAG ya está publicada: sus archivos no se reemplazan."
             gh release upload "$TAG" "${ARCHIVOS[@]}" --clobber
             gh release edit "$TAG" --title "Versión $VERSION" --notes-file "$RUNNER_TEMP/notas.md"
           else
-            gh release create "$TAG" "${ARCHIVOS[@]}" --verify-tag \
+            gh release create "$TAG" "${ARCHIVOS[@]}" --draft --verify-tag \
               --title "Versión $VERSION" --notes-file "$RUNNER_TEMP/notas.md"
           fi
+          # Solo la versión más alta queda como «Latest» (no al publicar a mano un tag viejo).
+          ULTIMA="$(git tag -l 'v[0-9]*.[0-9]*.[0-9]*' --sort=-v:refname | sed -n 1p)"
+          if [ "$TAG" = "$ULTIMA" ]; then ES_ULTIMA=true; else ES_ULTIMA=false; fi
+          gh release edit "$TAG" --draft=false --latest="$ES_ULTIMA"
+          [ "$(gh release view "$TAG" --json isImmutable --jq .isImmutable)" = true ] ||
+            echo "::warning::La Release $TAG se publicó, pero no es inmutable: activa «Release immutability» en Settings del repositorio."
