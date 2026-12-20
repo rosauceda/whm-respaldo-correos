@@ -579,6 +579,38 @@ class TestRevisionContenido(Base):
         self.assertIn("no dijo de quién es", e["sin_confirmar"])
         self.assertEqual(self.restic.snaps()[0]["tags"], ["pendiente:" + ANA])
 
+    def respaldar_con_linea_en_ls(self, linea):
+        """Respalda metiendo `linea` en medio de la salida normal de `restic ls --json`."""
+        normal = self.restic._ls
+
+        def ls(args):
+            lineas = normal(args, self.restic.snaps()).stdout.splitlines()
+            return R(0, out="\n".join(lineas[:3] + [linea] + lineas[3:]) + "\n")
+        self.restic.respuestas["ls"] = ls
+        return self.respaldar()
+
+    def test_linea_que_no_se_entiende_no_lo_confirma(self):
+        # Una linea cortada que describia un archivo de otro usuario: antes se saltaba y el
+        # respaldo se confirmaba sin haber revisado ese archivo.
+        cortada = '{"path": "%s/cur/robado", "type": "file", "uid": 0, "struct_t' % self.buzon
+        for linea in (cortada, "[]", '"texto"', json.dumps({"type": "file", "uid": 0, "struct_type": "node"})):
+            with self.subTest(linea=linea):
+                self.restic.repos.clear()
+                rc.escribir_json(rc.PENDIENTES_FILE, {})
+                e = self.respaldar_con_linea_en_ls(linea)
+                self.assertEqual(e["resultado"], "ALERTA")
+                self.assertIn("no se entiende", e["sin_confirmar"])
+                self.assertEqual(self.restic.comandos("tag"), [])
+                self.assertEqual(self.restic.snaps()[0]["tags"], ["pendiente:" + ANA])
+
+    def test_lineas_vacias_y_la_del_respaldo_se_ignoran(self):
+        for linea in ("", "   ", json.dumps({"message_type": "snapshot", "id": "x", "paths": []})):
+            with self.subTest(linea=linea):
+                self.restic.repos.clear()
+                e = self.respaldar_con_linea_en_ls(linea)
+                self.assertEqual(e["resultado"], "OK")
+                self.assertEqual(self.restic.snaps()[0]["tags"], [ANA])
+
     def test_pendiente_con_archivos_ajenos_se_descarta_al_confirmar(self):
         sid = "ab" * 32
         self.pendiente(sid, ANA)

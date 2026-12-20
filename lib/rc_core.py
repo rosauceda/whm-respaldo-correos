@@ -967,12 +967,18 @@ def _revisar_respaldo(sid, ruta, cfg):
         raise ErrorRC("No se pudo revisar el contenido del respaldo: " + _error_restic(r))
     nodos = []
     for linea in (r.stdout or "").splitlines():
+        if not linea.strip():
+            continue
+        # Toda linea tiene que entenderse: saltarse una dejaria sin revisar lo que describe.
         try:
             n = json.loads(linea)
         except ValueError:
-            continue
-        if not isinstance(n, dict) or not isinstance(n.get("path"), str):
+            n = None
+        if isinstance(n, dict) and (n.get("message_type") or n.get("struct_type")) == "snapshot":
             continue  # la primera linea describe el respaldo, no un archivo
+        if not isinstance(n, dict) or not isinstance(n.get("path"), str):
+            raise ErrorRC("restic devolvió una línea que no se entiende ({}): no se puede revisar "
+                          "el respaldo".format(recortar(linea, 120)))
         if not isinstance(n.get("uid"), int):
             raise ErrorRC("restic no dijo de quién es {}: no se puede revisar el respaldo".format(n["path"]))
         nodos.append((n["path"], n.get("type"), n["uid"]))
