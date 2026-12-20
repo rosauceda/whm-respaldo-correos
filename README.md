@@ -143,8 +143,8 @@ Cambia `respaldos-correo` por el nombre de tu bucket y asígnala a un usuario de
 En el servidor, como root:
 
 ```bash
-curl -LO https://github.com/rosauceda/whm-respaldo-correos/releases/latest/download/whm-respaldo-correos.tar.gz
-tar xzf whm-respaldo-correos.tar.gz && cd whm-respaldo-correos && bash install.sh
+curl -fLO https://github.com/rosauceda/whm-respaldo-correos/releases/latest/download/whm-respaldo-correos.tar.gz &&
+  tar xzf whm-respaldo-correos.tar.gz && cd whm-respaldo-correos && bash install.sh
 ```
 
 > [!TIP]
@@ -160,20 +160,23 @@ El instalador:
 
 ### Comprobar el paquete antes de instalarlo (recomendado)
 
-El instalador corre como root, así que conviene comprobar el paquete antes de correrlo. Es lo mismo de arriba, con dos revisiones entre la descarga y la instalación. Van encadenadas con `&&`: si una falla, se detiene ahí y no instala nada, aunque pegues el bloque completo.
+El instalador corre como root, así que conviene comprobar el paquete antes de correrlo. Es lo mismo de arriba, con dos revisiones entre la descarga y la instalación:
 
 ```bash
-curl -LO https://github.com/rosauceda/whm-respaldo-correos/releases/latest/download/whm-respaldo-correos.tar.gz
-curl -LO https://github.com/rosauceda/whm-respaldo-correos/releases/latest/download/whm-respaldo-correos.tar.gz.sha256
-
-# 1) que no se dañó al bajarlo
-# 2) que lo armó este repositorio en GitHub Actions
-sha256sum -c whm-respaldo-correos.tar.gz.sha256 &&
+# sha256sum: que no se dañó al bajarlo
+# gh attestation verify: que lo armó este repositorio en GitHub Actions
+cd "$(mktemp -d)" &&
+  curl -fLO https://github.com/rosauceda/whm-respaldo-correos/releases/latest/download/whm-respaldo-correos.tar.gz &&
+  curl -fLO https://github.com/rosauceda/whm-respaldo-correos/releases/latest/download/whm-respaldo-correos.tar.gz.sha256 &&
+  sha256sum -c whm-respaldo-correos.tar.gz.sha256 &&
   gh attestation verify whm-respaldo-correos.tar.gz -R rosauceda/whm-respaldo-correos &&
   tar xzf whm-respaldo-correos.tar.gz &&
   cd whm-respaldo-correos &&
   bash install.sh
 ```
+
+- **Todo va encadenado con `&&`.** Si una descarga o una revisión falla, se detiene ahí y no instala nada, aunque pegues el bloque completo. `curl -f` cuenta como falla una respuesta de error del servidor.
+- **Corre en una carpeta nueva de `mktemp -d`.** Así no puede revisar ni instalar un paquete viejo que hubiera quedado en la carpeta donde estás.
 
 `gh attestation verify` necesita [GitHub CLI](https://cli.github.com). Si no la tienes en el servidor, baja el mismo archivo en tu computadora, córrelo ahí y compara el SHA-256 con el del servidor.
 
@@ -201,14 +204,14 @@ En el servidor, como root:
 ```bash
 cat /usr/local/respaldo-correo/VERSION      # la versión que tienes
 
-cd "$(mktemp -d)"
-curl -LO https://github.com/rosauceda/whm-respaldo-correos/releases/latest/download/whm-respaldo-correos.tar.gz
-tar xzf whm-respaldo-correos.tar.gz && cd whm-respaldo-correos && bash install.sh
+cd "$(mktemp -d)" &&
+  curl -fLO https://github.com/rosauceda/whm-respaldo-correos/releases/latest/download/whm-respaldo-correos.tar.gz &&
+  tar xzf whm-respaldo-correos.tar.gz && cd whm-respaldo-correos && bash install.sh
 ```
 
 - **`mktemp -d`** crea una carpeta nueva y vacía para bajar el paquete. Así no se pisa ni se borra nada de lo que tengas, como un paquete viejo o un clon con cambios.
 - **El instalador** copia el programa a `/usr/local/respaldo-correo` y conserva la configuración, la contraseña del repositorio y el historial. Después de instalar, la carpeta temporal ya no se usa.
-- **Para comprobar el paquete**, usa el bloque de [Comprobar el paquete](#comprobar-el-paquete-antes-de-instalarlo-recomendado) dentro de la carpeta temporal, en lugar de las dos últimas líneas.
+- **Para comprobar el paquete**, usa en su lugar el bloque de [Comprobar el paquete](#comprobar-el-paquete-antes-de-instalarlo-recomendado): hace lo mismo, con las dos revisiones.
 - **Para ver qué cambió** en cada versión, revisa [Releases](https://github.com/rosauceda/whm-respaldo-correos/releases).
 
 <details>

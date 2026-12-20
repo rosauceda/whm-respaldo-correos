@@ -91,9 +91,9 @@ jobs:
             echo "En el servidor, como root:"
             echo
             echo '```bash'
-            echo 'cd "$(mktemp -d)"'
-            echo "curl -LO $BAJAR"
-            echo "tar xzf $PAQUETE && cd whm-respaldo-correos && bash install.sh"
+            echo 'cd "$(mktemp -d)" &&'
+            echo "  curl -fLO $BAJAR &&"
+            echo "  tar xzf $PAQUETE && cd whm-respaldo-correos && bash install.sh"
             echo '```'
             echo
             echo "Al actualizar, el instalador conserva la configuración, la contraseña del repositorio y el historial."
@@ -103,12 +103,11 @@ jobs:
             echo "Sale del tag firmado \`$TAG\` y se armó y probó en GitHub Actions. La Release es inmutable: sus archivos no se pueden cambiar después de publicarla."
             echo
             echo '```bash'
-            echo 'cd "$(mktemp -d)"'
-            echo "curl -LO $BAJAR"
-            echo "curl -LO $BAJAR.sha256"
-            echo
-            echo "# Si una revisión falla, se detiene y no instala nada."
-            echo "sha256sum -c $PAQUETE.sha256 &&"
+            echo "# Si una descarga o una revisión falla, se detiene y no instala nada."
+            echo 'cd "$(mktemp -d)" &&'
+            echo "  curl -fLO $BAJAR &&"
+            echo "  curl -fLO $BAJAR.sha256 &&"
+            echo "  sha256sum -c $PAQUETE.sha256 &&"
             echo "  gh attestation verify $PAQUETE -R $GITHUB_REPOSITORY &&"
             echo "  tar xzf $PAQUETE &&"
             echo "  cd whm-respaldo-correos &&"
