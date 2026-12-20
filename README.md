@@ -150,22 +150,6 @@ tar xzf whm-respaldo-correos.tar.gz && cd whm-respaldo-correos && bash install.s
 > [!TIP]
 > Esto baja la última versión publicada en [Releases](https://github.com/rosauceda/whm-respaldo-correos/releases). Cada una sale de un **tag firmado** (en GitHub aparece como *Verified*) y GitHub Actions la arma y la prueba antes de publicarla. No instales desde lo último de `main`.
 
-<details>
-<summary><b>Verificar el paquete antes de instalar (opcional)</b></summary>
-
-```bash
-# Que no se dañó al bajarlo:
-curl -LO https://github.com/rosauceda/whm-respaldo-correos/releases/latest/download/whm-respaldo-correos.tar.gz.sha256
-sha256sum -c whm-respaldo-correos.tar.gz.sha256
-
-# Que lo armó este repositorio en GitHub Actions:
-gh attestation verify whm-respaldo-correos.tar.gz -R rosauceda/whm-respaldo-correos
-```
-
-`gh attestation verify` necesita [GitHub CLI](https://cli.github.com); si no la tienes en el servidor, córrelo en tu computadora con el mismo archivo.
-
-</details>
-
 El instalador:
 
 - Instala restic desde EPEL si no está.
@@ -173,6 +157,25 @@ El instalador:
 - Genera la contraseña del repositorio en `/etc/respaldo-correo/restic-password`. Nunca la reemplaza si ya existe.
 - Registra el plugin en WHM y programa el respaldo diario.
 - Se puede volver a correr para actualizar: conserva la configuración, la contraseña y el historial.
+
+### Comprobar el paquete antes de instalarlo (recomendado)
+
+El instalador corre como root, así que conviene comprobar el paquete antes de correrlo. Es lo mismo de arriba, con dos revisiones entre la descarga y la instalación:
+
+```bash
+curl -LO https://github.com/rosauceda/whm-respaldo-correos/releases/latest/download/whm-respaldo-correos.tar.gz
+curl -LO https://github.com/rosauceda/whm-respaldo-correos/releases/latest/download/whm-respaldo-correos.tar.gz.sha256
+
+# Que no se dañó al bajarlo:
+sha256sum -c whm-respaldo-correos.tar.gz.sha256
+
+# Que lo armó este repositorio en GitHub Actions:
+gh attestation verify whm-respaldo-correos.tar.gz -R rosauceda/whm-respaldo-correos
+
+tar xzf whm-respaldo-correos.tar.gz && cd whm-respaldo-correos && bash install.sh
+```
+
+`gh attestation verify` necesita [GitHub CLI](https://cli.github.com). Si no la tienes en el servidor, baja el mismo archivo en tu computadora, córrelo ahí y compara el SHA-256 con el del servidor.
 
 ### Configuración inicial
 
@@ -193,13 +196,20 @@ Entra a **WHM → Plugins → Respaldo de Correo → Configuración**:
 
 ### Actualizar
 
-Los mismos pasos que para instalar, en la carpeta donde lo descargaste. El `rm -rf` borra solo el paquete anterior; la configuración, la contraseña y el historial están en otro lado y el instalador los conserva:
+En el servidor, como root:
 
 ```bash
-rm -rf whm-respaldo-correos whm-respaldo-correos.tar.gz
+cat /usr/local/respaldo-correo/VERSION      # la versión que tienes
+
+cd "$(mktemp -d)"
 curl -LO https://github.com/rosauceda/whm-respaldo-correos/releases/latest/download/whm-respaldo-correos.tar.gz
 tar xzf whm-respaldo-correos.tar.gz && cd whm-respaldo-correos && bash install.sh
 ```
+
+- **`mktemp -d`** crea una carpeta nueva y vacía para bajar el paquete. Así no se pisa ni se borra nada de lo que tengas, como un paquete viejo o un clon con cambios.
+- **El instalador** copia el programa a `/usr/local/respaldo-correo` y conserva la configuración, la contraseña del repositorio y el historial. Después de instalar, la carpeta temporal ya no se usa.
+- **Para comprobar el paquete**, baja también el `.sha256` y haz las dos revisiones de [Comprobar el paquete](#comprobar-el-paquete-antes-de-instalarlo-recomendado) antes del `tar`.
+- **Para ver qué cambió** en cada versión, revisa [Releases](https://github.com/rosauceda/whm-respaldo-correos/releases).
 
 <details>
 <summary><b>Si lo instalaste con <code>git clone</code></b></summary>
